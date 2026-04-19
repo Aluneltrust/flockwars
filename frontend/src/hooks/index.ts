@@ -6,5 +6,5 @@ export type { WalletState } from './useBSVWallet';
 
 // useMultiplayer hook
 export { useMultiplayer } from './useMultiplayer';
-export type { MultiplayerCallbacks, PaymentRequest  } from './useMultiplayer';
+export type { MultiplayerCallbacks, HitLogEntry } from './useMultiplayer';
 

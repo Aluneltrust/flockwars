@@ -89,9 +89,9 @@ export default function StakeTierSelector({
       </div>
       
       <div className="fee-notice">
-        <span><Wind size={14} className="icon-inline" /> Miss → Escrow Pot</span>
-        <span><Flame size={14} className="icon-inline" /> Hit → Paid by defender</span>
-        <span><Trophy size={14} className="icon-inline" /> Winner gets 50% of pot</span>
+        <span><Wind size={14} className="icon-inline" /> Misses are free</span>
+        <span><Flame size={14} className="icon-inline" /> Each hit = stake amount from opponent's bond</span>
+        <span><Trophy size={14} className="icon-inline" /> One upfront bond, zero in-game signatures</span>
       </div>
       
       {selectedTier > 0 && (

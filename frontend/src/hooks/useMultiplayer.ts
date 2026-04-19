@@ -1,6 +1,5 @@
 // ============================================================================
-// USE MULTIPLAYER HOOK — Updated for escrow/payment server protocol
-// With automatic game reconnection on disconnect/reconnect
+// USE MULTIPLAYER HOOK — Bond + Hit Ledger protocol
 // ============================================================================
 
 import { useState, useRef, useCallback, useEffect } from 'react';
@@ -9,16 +8,24 @@ import { BACKEND_URL } from '../constants/gameConstants';
 import { soundManager } from '../services/SoundManager';
 import { setSessionToken } from '../services/BSVWalletService';
 
-export type GamePhase = 'connect' | 'lobby' | 'matchmaking' | 'setup' | 'playing' | 'paused' | 'gameover';
+export type GamePhase =
+  | 'connect'
+  | 'lobby'
+  | 'matchmaking'
+  | 'funding'      // both players must deposit bond
+  | 'placement'    // place sheep
+  | 'playing'
+  | 'gameover';
 export type PlayerRole = 'player1' | 'player2';
 export type TurnState = 'player' | 'opponent';
 
-export interface PaymentRequest {
-  type: 'miss' | 'hit';
-  amount: number;
-  toAddress: string;
-  fromAddress: string;
-  message: string;
+export interface HitLogEntry {
+  shooter: PlayerRole;
+  row: number;
+  col: number;
+  result: 'hit' | 'miss';
+  satsCharged: number;
+  ts: number;
 }
 
 export interface GameState {
@@ -30,15 +37,19 @@ export interface GameState {
   currentTurn: TurnState;
   opponentReady: boolean;
   winner: 'player' | 'opponent' | null;
-  gamePot: number;
   myMisses: number;
   opponentMisses: number;
+  myHitsReceived: number;
+  opponentHitsReceived: number;
   escrowAddress: string;
-  missSats: number;
   hitSats: number;
-  pendingPayment: PaymentRequest | null;
-  isPaused: boolean;
-  pauseMessage: string;
+  bondSats: number;
+  hitLog: HitLogEntry[];
+  turnSecondsLeft: number | null;
+  myFunded: boolean;
+  opponentFunded: boolean;
+  fundingTimeoutMs: number;
+  bsvPrice: number;
 }
 
 export interface MultiplayerCallbacks {
@@ -47,47 +58,64 @@ export interface MultiplayerCallbacks {
     opponent: { username: string; address: string };
     role: PlayerRole;
     escrowAddress: string;
-    missSats: number;
     hitSats: number;
+    bondSats: number;
+    bsvPrice: number;
+    fundingTimeoutMs: number;
+    tier: { name: string; hitCents: number };
   }) => void;
+  onFundingProgress: (data: { p1Funded: boolean; p2Funded: boolean; self: boolean }) => void;
+  onFundingComplete: (data: { currentTurn: PlayerRole; hitSats: number; bondSats: number }) => void;
+  onFundingCancelled: (data: { reason: string; p1Funded: boolean; p2Funded: boolean }) => void;
   onOpponentReady: () => void;
-  onGameStart: (data: { currentTurn: string; missSats: number; hitSats: number }) => void;
+  onGameStart: (data: { currentTurn: PlayerRole; hitSats: number; bondSats: number }) => void;
   onShotResult: (data: {
     position: { row: number; col: number };
     result: 'hit' | 'miss';
-    amountSats: number;
-    pot: number;
+    satsCharged: number;
     opponentSheepRemaining: number;
+    opponentHitsReceived: number;
+    logEntry: HitLogEntry;
   }) => void;
   onOpponentShot: (data: {
     position: { row: number; col: number };
     result: 'hit' | 'miss';
-    pot: number;
+    satsCharged: number;
     sheepRemaining: number;
+    hitsReceived: number;
+    logEntry: HitLogEntry;
   }) => void;
-  onPaymentRequired: (payment: PaymentRequest) => void;
-  onPaymentConfirmed: (data: { txid: string }) => void;
-  onTurnChange: (data: { currentTurn: string; pot: number }) => void;
+  onTurnChange: (data: {
+    currentTurn: PlayerRole;
+    p1HitsReceived: number;
+    p2HitsReceived: number;
+  }) => void;
+  onTurnCountdown: (data: { secondsLeft: number; currentTurn: PlayerRole }) => void;
   onGameOver: (data: {
-    winner: string;
+    winner: PlayerRole;
     reason: string;
-    pot: number;
-    winnerPayout: number;
+    forfeited: boolean;
     settleTxid: string;
+    bondSats: number;
+    hitSats: number;
+    p1HitsReceived: number;
+    p2HitsReceived: number;
+    yourPayout: number;
+    breakdown?: { p1Payout: number; p2Payout: number; platformCut: number; fee: number; available: number };
+    hitLog: HitLogEntry[];
     message: string;
   }) => void;
-  onFundsNeeded: (data: { amountNeeded: number; address: string; timeoutMs: number; message: string }) => void;
   onOpponentDisconnected: (data: { gameOver: boolean; message: string }) => void;
-  onError: (data: { message: string; needSats?: number; haveSats?: number }) => void;
-  // NEW: called when reconnection restores game state
+  onError: (data: { message: string }) => void;
+  onFundingError: (data: { error: string }) => void;
   onReconnected?: (gameState: any) => void;
 }
 
 // ============================================================================
-// SESSION STORAGE HELPERS — persist active game across disconnects/refreshes
+// SESSION STORAGE HELPERS
 // ============================================================================
 
-const ACTIVE_GAME_KEY = 'herdswacker_active_game';
+const ACTIVE_GAME_KEY = 'flockwars_active_game';
 
 interface ActiveGameInfo {
   gameId: string;
@@ -96,16 +124,14 @@ interface ActiveGameInfo {
   opponentName: string;
   opponentAddress: string;
   escrowAddress: string;
-  missSats: number;
   hitSats: number;
+  bondSats: number;
   stakeTier: number;
   savedAt: number;
 }
 
 function saveActiveGame(info: ActiveGameInfo): void {
-  try {
-    localStorage.setItem(ACTIVE_GAME_KEY, JSON.stringify(info));
-  } catch { /* storage not available */ }
+  try { localStorage.setItem(ACTIVE_GAME_KEY, JSON.stringify(info)); } catch { /* noop */ }
 }
 
 function loadActiveGame(): ActiveGameInfo | null {
@@ -113,21 +139,16 @@ function loadActiveGame(): ActiveGameInfo | null {
     const raw = localStorage.getItem(ACTIVE_GAME_KEY);
     if (!raw) return null;
     const info: ActiveGameInfo = JSON.parse(raw);
-    // Expire after 30 minutes (covers long games + pause time)
     if (Date.now() - info.savedAt > 30 * 60 * 1000) {
       clearActiveGame();
       return null;
     }
     return info;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 function clearActiveGame(): void {
-  try {
-    localStorage.removeItem(ACTIVE_GAME_KEY);
-  } catch { /* ignore */ }
+  try { localStorage.removeItem(ACTIVE_GAME_KEY); } catch { /* noop */ }
 }
 
 // ============================================================================
@@ -138,7 +159,6 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
   const socketRef = useRef<Socket | null>(null);
   const myRoleRef = useRef<PlayerRole>('player1');
   const addressRef = useRef<string>('');
-  const reconnectAttemptedRef = useRef(false);
 
   const [isConnected, setIsConnected] = useState(false);
   const [gamePhase, setGamePhase] = useState<GamePhase>('connect');
@@ -149,31 +169,33 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
   const [currentTurn, setCurrentTurn] = useState<TurnState>('player');
   const [opponentReady, setOpponentReady] = useState(false);
   const [winner, setWinner] = useState<'player' | 'opponent' | null>(null);
-  const [gamePot, setGamePot] = useState(0);
   const [myMisses, setMyMisses] = useState(0);
   const [opponentMisses, setOpponentMisses] = useState(0);
+  const [myHitsReceived, setMyHitsReceived] = useState(0);
+  const [opponentHitsReceived, setOpponentHitsReceived] = useState(0);
   const [message, setMessage] = useState('');
 
-  // Payment flow state
   const [escrowAddress, setEscrowAddress] = useState('');
-  const [missSats, setMissSats] = useState(0);
   const [hitSats, setHitSats] = useState(0);
-  const [pendingPayment, setPendingPayment] = useState<PaymentRequest | null>(null);
-  const [isPaused, setIsPaused] = useState(false);
-  const [pauseMessage, setPauseMessage] = useState('');
+  const [bondSats, setBondSats] = useState(0);
+  const [bsvPrice, setBsvPrice] = useState(0);
+  const [fundingTimeoutMs, setFundingTimeoutMs] = useState(180_000);
+
+  const [myFunded, setMyFunded] = useState(false);
+  const [opponentFunded, setOpponentFunded] = useState(false);
+
+  const [hitLog, setHitLog] = useState<HitLogEntry[]>([]);
+  const [turnSecondsLeft, setTurnSecondsLeft] = useState<number | null>(null);
   const [isReconnecting, setIsReconnecting] = useState(false);
 
   // ========================================================================
-  // ATTEMPT RECONNECT — called on socket (re)connect if we have a saved game
+  // RECONNECT
   // ========================================================================
   const attemptReconnect = useCallback((socket: Socket) => {
     const saved = loadActiveGame();
     if (!saved) return;
-
-    // Use saved address or current address
     const addr = addressRef.current || saved.address;
     if (!addr || !saved.gameId) return;
-
     console.log(`🔄 Attempting reconnect to game ${saved.gameId.slice(0, 8)}...`);
     setIsReconnecting(true);
     setMessage('Reconnecting to game...');
@@ -186,46 +208,30 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     const socket = io(BACKEND_URL, {
       transports: ['websocket', 'polling'],
       autoConnect: true,
-      reconnection: true,          // Enable auto-reconnect
-      reconnectionAttempts: 10,    // Try up to 10 times
-      reconnectionDelay: 1000,     // Start with 1s delay
-      reconnectionDelayMax: 5000,  // Cap at 5s delay
+      reconnection: true,
+      reconnectionAttempts: 10,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000,
     });
 
     socket.on('connect', () => {
       console.log('🔌 Connected to server');
       setIsConnected(true);
-
-      // Always check for an active game to reconnect to — whether this is
-      // the first connect or a re-connect. This handles the case where the
-      // user closed the tab and opened a fresh one.
       const saved = loadActiveGame();
-      if (saved && addressRef.current) {
-        attemptReconnect(socket);
-      }
+      if (saved && addressRef.current) attemptReconnect(socket);
     });
 
-    socket.on('session_token', ({ token }: { token: string }) => {
-      setSessionToken(token);
-    });
+    socket.on('session_token', ({ token }: { token: string }) => setSessionToken(token));
 
     socket.on('disconnect', (reason) => {
       console.log(`🔌 Disconnected: ${reason}`);
       setIsConnected(false);
-
-      // Don't reset game state on disconnect — we want to reconnect
-      if (reason === 'io server disconnect') {
-        // Server kicked us — force reconnect
-        socket.connect();
-      }
-      // For other reasons (transport close, ping timeout), socket.io
-      // will auto-reconnect since we enabled reconnection: true
+      if (reason === 'io server disconnect') socket.connect();
     });
 
-    // ======================================================================
+    // ====================================================================
     // MATCHMAKING
-    // ======================================================================
-
+    // ====================================================================
     socket.on('matchmaking_started', ({ tier }) => {
       setMessage(`Searching for ${tier} opponent...`);
       setGamePhase('matchmaking');
@@ -236,24 +242,32 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       setGamePhase('lobby');
     });
 
-    // ======================================================================
-    // MATCH FOUND — includes escrow address and sat values
-    // ======================================================================
-
+    // ====================================================================
+    // MATCH FOUND → transition to FUNDING phase
+    // ====================================================================
     socket.on('match_found', (data) => {
-      const { gameId: gid, opponent, role, escrowAddress: escrow, missSats: ms, hitSats: hs } = data;
+      const { gameId: gid, opponent, role, escrowAddress: escrow, hitSats: hs, bondSats: bs, bsvPrice: px, fundingTimeoutMs: fto } = data;
       setGameId(gid);
       setOpponentName(opponent.username);
       setOpponentAddress(opponent.address);
       setMyRole(role);
       myRoleRef.current = role;
       setEscrowAddress(escrow);
-      setMissSats(ms);
       setHitSats(hs);
-      setGamePhase('setup');
-      setMessage(`Matched with ${opponent.username}! Place your sheep.`);
+      setBondSats(bs);
+      setBsvPrice(px);
+      setFundingTimeoutMs(fto);
+      setMyFunded(false);
+      setOpponentFunded(false);
+      setHitLog([]);
+      setMyHitsReceived(0);
+      setOpponentHitsReceived(0);
+      setMyMisses(0);
+      setOpponentMisses(0);
+      setWinner(null);
+      setGamePhase('funding');
+      setMessage(`Matched with ${opponent.username}. Deposit your bond to start.`);
 
-      // Persist active game for reconnection
       saveActiveGame({
         gameId: gid,
         address: addressRef.current,
@@ -261,8 +275,8 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
         opponentName: opponent.username,
         opponentAddress: opponent.address,
         escrowAddress: escrow,
-        missSats: ms,
         hitSats: hs,
+        bondSats: bs,
         stakeTier: 0,
         savedAt: Date.now(),
       });
@@ -270,10 +284,35 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       callbacks.onMatchFound(data);
     });
 
-    // ======================================================================
-    // SETUP
-    // ======================================================================
+    // ====================================================================
+    // FUNDING
+    // ====================================================================
+    socket.on('funding_progress', (data: { p1Funded: boolean; p2Funded: boolean; self: boolean }) => {
+      setMyFunded(myRoleRef.current === 'player1' ? data.p1Funded : data.p2Funded);
+      setOpponentFunded(myRoleRef.current === 'player1' ? data.p2Funded : data.p1Funded);
+      callbacks.onFundingProgress(data);
+    });
 
+    socket.on('funding_complete', (data) => {
+      setGamePhase('placement');
+      setMessage('Both players funded — place your sheep!');
+      callbacks.onFundingComplete(data);
+    });
+
+    socket.on('funding_cancelled', (data) => {
+      setMessage(data.reason || 'Funding cancelled');
+      clearActiveGame();
+      callbacks.onFundingCancelled(data);
+    });
+
+    socket.on('funding_error', (data) => {
+      setMessage(`Bond deposit failed: ${data.error}`);
+      callbacks.onFundingError(data);
+    });
+
+    // ====================================================================
+    // PLACEMENT
+    // ====================================================================
     socket.on('opponent_ready', () => {
       setOpponentReady(true);
       setMessage('Opponent is ready! Waiting for you...');
@@ -281,137 +320,65 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     });
 
     socket.on('game_start', (data) => {
-      const { currentTurn: turn, missSats: ms, hitSats: hs } = data;
+      const { currentTurn: turn } = data;
       setGamePhase('playing');
-      setMissSats(ms);
-      setHitSats(hs);
       const isMyTurn = turn === myRoleRef.current;
       setCurrentTurn(isMyTurn ? 'player' : 'opponent');
       setMessage(isMyTurn ? 'Your turn! Fire at will!' : "Opponent's turn...");
+      setTurnSecondsLeft(null);
       soundManager.speakRandom('startGame');
       callbacks.onGameStart(data);
     });
 
-    // ======================================================================
-    // SHOT RESULT — server resolved hit/miss
-    // ======================================================================
-
+    // ====================================================================
+    // SHOT FLOW (zero-tx — resolves immediately)
+    // ====================================================================
     socket.on('shot_result', (data) => {
-      if (data.result === 'miss') {
-        setMyMisses(prev => prev + 1);
-      }
-      setGamePot(data.pot);
+      if (data.result === 'miss') setMyMisses(p => p + 1);
+      setOpponentHitsReceived(data.opponentHitsReceived);
+      if (data.logEntry) setHitLog(prev => [...prev, data.logEntry]);
       callbacks.onShotResult(data);
     });
 
     socket.on('opponent_shot', (data) => {
-      if (data.result === 'miss') {
-        setOpponentMisses(prev => prev + 1);
-      }
-      setGamePot(data.pot);
+      if (data.result === 'miss') setOpponentMisses(p => p + 1);
+      setMyHitsReceived(data.hitsReceived);
+      if (data.logEntry) setHitLog(prev => [...prev, data.logEntry]);
       callbacks.onOpponentShot(data);
     });
 
-    // ======================================================================
-    // PAYMENT FLOW — server tells client to send TX
-    // ======================================================================
-
-    socket.on('payment_required', (data: PaymentRequest) => {
-      console.log('Payment required:', data);
-      setPendingPayment(data);
-      setMessage(data.message);
-
-      // Safety: clear pending after 30s if not resolved
-      setTimeout(() => {
-        setPendingPayment(prev => {
-          if (prev === data) {
-            console.warn('Payment timed out, clearing pending state');
-            return null;
-          }
-          return prev;
-        });
-      }, 30000);
-
-      callbacks.onPaymentRequired(data);
-    });
-
-    socket.on('payment_verification', (data) => {
-      if (data.success) {
-        setPendingPayment(null);
-        console.log('Payment verified:', data.txid);
-      } else {
-        setPendingPayment(null);
-        setMessage(`Payment failed: ${data.error}. Try again.`);
-      }
-    });
-
-    socket.on('payment_confirmed', (data) => {
-      setPendingPayment(null);
-      callbacks.onPaymentConfirmed(data);
-    });
-
-    // ======================================================================
-    // PAUSE / RESUME — player needs funds
-    // ======================================================================
-
-    socket.on('funds_needed', (data) => {
-      setIsPaused(true);
-      setGamePhase('paused');
-      setPauseMessage(data.message);
-      setMessage(data.message);
-      callbacks.onFundsNeeded(data);
-    });
-
-    socket.on('game_paused', (data) => {
-      setIsPaused(true);
-      setGamePhase('paused');
-      setPauseMessage(data.reason);
-      setMessage(data.reason);
-    });
-
-    socket.on('game_resumed', (data) => {
-      setIsPaused(false);
-      setGamePhase('playing');
-      setPauseMessage('');
-      setMessage(data.message || 'Game resumed!');
-    });
-
-    // ======================================================================
-    // TURN CHANGE
-    // ======================================================================
-
+    // ====================================================================
+    // TURN CHANGE & COUNTDOWN
+    // ====================================================================
     socket.on('turn_change', (data) => {
-      const { currentTurn: turn, pot } = data;
+      const { currentTurn: turn } = data;
       const isMyTurn = turn === myRoleRef.current;
       setCurrentTurn(isMyTurn ? 'player' : 'opponent');
-      setGamePot(pot);
       setMessage(isMyTurn ? 'Your turn!' : "Opponent's turn...");
+      setTurnSecondsLeft(null);
       callbacks.onTurnChange(data);
     });
 
-    // ======================================================================
-    // SETTLING — server is processing escrow settlement
-    // ======================================================================
-
-    socket.on('settling', (data) => {
-      setMessage(data.message || '💰 Settling accounts...');
+    socket.on('turn_countdown', (data: { secondsLeft: number; currentTurn: PlayerRole }) => {
+      // Only the active player receives ticks
+      if (data.currentTurn === myRoleRef.current) {
+        setTurnSecondsLeft(data.secondsLeft);
+      }
+      callbacks.onTurnCountdown(data);
     });
 
-    // ======================================================================
-    // GAME OVER — includes settlement TX
-    // ======================================================================
+    // ====================================================================
+    // SETTLING & GAME OVER
+    // ====================================================================
+    socket.on('settling', (data) => setMessage(data.message || '💰 Settling accounts...'));
 
     socket.on('game_over', (data) => {
       const playerWon = data.winner === myRoleRef.current;
       setWinner(playerWon ? 'player' : 'opponent');
       setGamePhase('gameover');
-      setGamePot(data.pot);
-      setPendingPayment(null);
-      setIsPaused(false);
+      setTurnSecondsLeft(null);
       setMessage(data.message || (playerWon ? 'You won!' : 'You lost!'));
       soundManager.speakPlatform('platformGameEnd');
-
-      // Game is over — clear saved game
       clearActiveGame();
 
       if (playerWon) {
@@ -425,10 +392,9 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       callbacks.onGameOver(data);
     });
 
-    // ======================================================================
+    // ====================================================================
     // DISCONNECT / RECONNECT
-    // ======================================================================
-
+    // ====================================================================
     socket.on('opponent_disconnected', (data) => {
       if (data.gameOver) {
         setWinner('player');
@@ -440,13 +406,10 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       callbacks.onOpponentDisconnected(data);
     });
 
-    socket.on('opponent_reconnected', () => {
-      setMessage('Opponent reconnected!');
-    });
+    socket.on('opponent_reconnected', () => setMessage('Opponent reconnected!'));
 
     socket.on('reconnect_result', (data) => {
       setIsReconnecting(false);
-
       if (data.success) {
         const gs = data.gameState;
         setGameId(gs.gameId);
@@ -454,74 +417,65 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
         myRoleRef.current = gs.role;
         setOpponentName(gs.opponent.username);
         setOpponentAddress(gs.opponent.address);
-        setGamePot(gs.pot);
-        setMissSats(gs.missSats);
         setHitSats(gs.hitSats);
-        setGamePhase(gs.phase === 'paused' ? 'paused' : 'playing');
+        setBondSats(gs.bondSats);
+        setEscrowAddress(gs.escrowAddress || '');
+        setMyFunded(gs.role === 'player1' ? gs.p1Funded : gs.p2Funded);
+        setOpponentFunded(gs.role === 'player1' ? gs.p2Funded : gs.p1Funded);
+        setMyHitsReceived(gs.myHitsReceived || 0);
+        setOpponentHitsReceived(gs.opponentHitsReceived || 0);
+        setHitLog(gs.hitLog || []);
+
+        const phase: GamePhase =
+          gs.phase === 'funding' ? 'funding' :
+          gs.phase === 'placement' ? 'placement' :
+          gs.phase === 'gameover' ? 'gameover' : 'playing';
+        setGamePhase(phase);
+
         const isMyTurn = gs.currentTurn === gs.role;
         setCurrentTurn(isMyTurn ? 'player' : 'opponent');
         setMessage('Reconnected!');
 
-        // Re-save with fresh timestamp
         saveActiveGame({
           gameId: gs.gameId,
           address: addressRef.current,
           role: gs.role,
           opponentName: gs.opponent.username,
           opponentAddress: gs.opponent.address,
-          escrowAddress: escrowAddress || '',
-          missSats: gs.missSats,
+          escrowAddress: gs.escrowAddress || '',
           hitSats: gs.hitSats,
+          bondSats: gs.bondSats,
           stakeTier: 0,
           savedAt: Date.now(),
         });
 
-        if (gs.pendingPayment) {
-          setPendingPayment({
-            type: 'miss',
-            amount: gs.pendingPayment.amount,
-            toAddress: gs.pendingPayment.toAddress,
-            fromAddress: '',
-            message: 'You have a pending payment — send it now.',
-          });
-        }
-
-        // Notify parent component to restore board state
         callbacks.onReconnected?.(gs);
       } else {
-        console.log(`Reconnect failed: ${data.error}`);
-        // Game is gone — clear saved state and go to lobby
         clearActiveGame();
         setMessage(data.error === 'Game not found' ? '' : `Reconnect failed: ${data.error}`);
         setGamePhase('lobby');
       }
     });
 
-    // ======================================================================
+    // ====================================================================
     // ERRORS
-    // ======================================================================
-
+    // ====================================================================
     socket.on('error', (data) => {
       setMessage(`Error: ${data.message}`);
       callbacks.onError(data);
     });
 
     socketRef.current = socket;
-  }, [callbacks]);
+  }, [callbacks, attemptReconnect]);
 
   // ========================================================================
   // ACTIONS
   // ========================================================================
 
-  const setAddress = useCallback((address: string) => {
-    addressRef.current = address;
-  }, []);
+  const setAddress = useCallback((address: string) => { addressRef.current = address; }, []);
 
   const findMatch = useCallback((address: string, username: string, stakeTier: number) => {
-    if (!username) {
-      setMessage('Please enter a username first!');
-      return;
-    }
+    if (!username) { setMessage('Please enter a username first!'); return; }
     addressRef.current = address;
     socketRef.current?.emit('find_match', { address, username, stakeTier });
   }, []);
@@ -532,6 +486,10 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     setMessage('');
   }, []);
 
+  const fundGame = useCallback((rawTxHex: string) => {
+    socketRef.current?.emit('fund_game', { rawTxHex });
+  }, []);
+
   const submitSheepPositions = useCallback((positions: { row: number; col: number }[]) => {
     socketRef.current?.emit('player_ready', { positions });
   }, []);
@@ -540,21 +498,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     socketRef.current?.emit('fire_shot', { position });
   }, []);
 
-  const verifyPayment = useCallback((txid: string) => {
-    socketRef.current?.emit('verify_payment', { txid });
-  }, []);
-
-  const submitPayment = useCallback((rawTxHex: string) => {
-    socketRef.current?.emit('submit_payment', { rawTxHex });
-  }, []);
-
-  const notifyFundsAdded = useCallback(() => {
-    socketRef.current?.emit('funds_added');
-  }, []);
-
-  const forfeit = useCallback(() => {
-    socketRef.current?.emit('forfeit');
-  }, []);
+  const forfeit = useCallback(() => { socketRef.current?.emit('forfeit'); }, []);
 
   const leaveGame = useCallback(() => {
     socketRef.current?.emit('leave_game');
@@ -565,30 +509,12 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     socketRef.current?.emit('reconnect_game', { gameId, address });
   }, []);
 
-  const clearPendingPayment = useCallback(() => {
-    setPendingPayment(null);
-  }, []);
+  const checkPendingReconnect = useCallback((): boolean => loadActiveGame() !== null, []);
 
-  // Check if there's an active game to reconnect to (called from parent on mount)
-  const checkPendingReconnect = useCallback((): boolean => {
-    const saved = loadActiveGame();
-    return saved !== null;
-  }, []);
-
-  // Trigger reconnect manually (e.g., after wallet unlock)
-  // Must handle case where socket isn't connected yet (first load after tab close)
   const triggerReconnect = useCallback((address: string) => {
     addressRef.current = address;
-
-    if (socketRef.current?.connected) {
-      // Socket already connected — reconnect immediately
-      attemptReconnect(socketRef.current);
-    } else {
-      // Socket not connected yet — connect first, then reconnect on connect
-      // The socket.on('connect') handler will check for saved game and
-      // call attemptReconnect since addressRef is now set
-      setGamePhase('lobby'); // This triggers the useEffect that calls connect()
-    }
+    if (socketRef.current?.connected) attemptReconnect(socketRef.current);
+    else setGamePhase('lobby');
   }, [attemptReconnect]);
 
   const resetGame = useCallback(() => {
@@ -602,15 +528,17 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     setWinner(null);
     setOpponentReady(false);
     setMessage('');
-    setGamePot(0);
     setMyMisses(0);
     setOpponentMisses(0);
+    setMyHitsReceived(0);
+    setOpponentHitsReceived(0);
     setEscrowAddress('');
-    setMissSats(0);
     setHitSats(0);
-    setPendingPayment(null);
-    setIsPaused(false);
-    setPauseMessage('');
+    setBondSats(0);
+    setMyFunded(false);
+    setOpponentFunded(false);
+    setHitLog([]);
+    setTurnSecondsLeft(null);
   }, [leaveGame]);
 
   const goToLobby = useCallback(() => {
@@ -618,11 +546,8 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     setMessage('');
   }, []);
 
-  // Cleanup on unmount
   useEffect(() => {
-    return () => {
-      socketRef.current?.disconnect();
-    };
+    return () => { socketRef.current?.disconnect(); };
   }, []);
 
   return {
@@ -632,27 +557,29 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     gameId,
     opponentName,
     opponentAddress,
-
-    // Socket ref (for lobby event listeners)
     socketRef,
     myRole,
     myRoleRef,
     currentTurn,
     opponentReady,
     winner,
-    gamePot,
     myMisses,
     opponentMisses,
+    myHitsReceived,
+    opponentHitsReceived,
     message,
     escrowAddress,
-    missSats,
     hitSats,
-    pendingPayment,
-    isPaused,
-    pauseMessage,
+    bondSats,
+    bsvPrice,
+    fundingTimeoutMs,
+    myFunded,
+    opponentFunded,
+    hitLog,
+    turnSecondsLeft,
     isReconnecting,
 
-    // Setters (for external use)
+    // Setters
     setMessage,
     setGamePhase,
     setAddress,
@@ -661,17 +588,14 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     connect,
     findMatch,
     cancelMatchmaking,
+    fundGame,
     submitSheepPositions,
     fireShot,
-    verifyPayment,
-    submitPayment,
-    notifyFundsAdded,
     forfeit,
     leaveGame,
     reconnectGame,
     resetGame,
     goToLobby,
-    clearPendingPayment,
     checkPendingReconnect,
     triggerReconnect,
   };

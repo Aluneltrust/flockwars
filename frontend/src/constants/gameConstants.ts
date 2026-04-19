@@ -16,29 +16,31 @@ export const BSV_NETWORK = import.meta.env.VITE_BSV_NETWORK || 'main';
 
 // ============================================================================
 // STAKE TIERS — must match server's constants.ts
+// Bond model: each player deposits MAX_SHEEP × hitCents upfront (one tx).
+// Misses are free. Hits debit the defender's bond in server memory.
 // ============================================================================
-// missCents: shooter pays escrow on miss
-// hitCents: defender pays shooter on hit
-// Server converts cents → sats at match time using live BSV price
 
 export interface StakeTierDef {
   tier: number;
   name: string;
-  missCents: number;
   hitCents: number;
 }
 
 export const STAKE_TIERS: StakeTierDef[] = [
-  { tier: 1,   name: 'Penny',    missCents: 0.5,  hitCents: 1   },
-  { tier: 5,   name: 'Nickel',   missCents: 2.5,  hitCents: 5   },
-  { tier: 10,  name: 'Dime',     missCents: 5,    hitCents: 10  },
-  { tier: 25,  name: 'Quarter',  missCents: 12.5, hitCents: 25  },
-  { tier: 50,  name: 'Half',     missCents: 25,   hitCents: 50  },
-  { tier: 100, name: 'Dollar',   missCents: 50,   hitCents: 100 },
+  { tier: 1,   name: 'Penny',    hitCents: 1   },
+  { tier: 5,   name: 'Nickel',   hitCents: 5   },
+  { tier: 10,  name: 'Dime',     hitCents: 10  },
+  { tier: 25,  name: 'Quarter',  hitCents: 25  },
+  { tier: 50,  name: 'Half',     hitCents: 50  },
+  { tier: 100, name: 'Dollar',   hitCents: 100 },
 ];
 
 export function getTierByValue(tier: number): StakeTierDef | undefined {
   return STAKE_TIERS.find(t => t.tier === tier);
+}
+
+export function getHitBondCents(tier: StakeTierDef): number {
+  return MAX_SHEEP * tier.hitCents;
 }
 
 // Arena helpers

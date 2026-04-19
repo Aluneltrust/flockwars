@@ -222,7 +222,7 @@ export function ConnectScreen({ isProcessing, onCreateWallet, onImportWif }: Con
           </div>
           <div className="rule-item">
             <span className="rule-icon"><Trophy size={18} /></span>
-            <span>Win 80% of the pot!</span>
+            <span>Hit more sheep than your opponent to win more than you lose!</span>
           </div>
         </div>
 
@@ -422,17 +422,17 @@ export function PausedModal({ pauseMessage, fundsCountdown, walletAddress, onFun
 interface GameOverModalProps {
   winner: 'player' | 'opponent' | null;
   message: string;
-  gamePot: number;
+  gamePot: number;      // total escrow (both bonds)
   myMisses: number;
   opponentMisses: number;
-  missSats: number;
+  missSats: number;     // deprecated — misses are free now, retained for backward-compat
   opponentName: string;
   balance: number;
   onPlayAgain: () => void;
 }
 
 export function GameOverModal(props: GameOverModalProps) {
-  const { winner, message, gamePot, myMisses, opponentMisses, missSats, opponentName, balance, onPlayAgain } = props;
+  const { winner, message, gamePot, opponentName, balance, onPlayAgain } = props;
 
   return (
     <div className="modal-overlay">
@@ -444,23 +444,12 @@ export function GameOverModal(props: GameOverModalProps) {
         <p>{message}</p>
 
         <div className="pot-breakdown">
-          <div className="pot-title"><Coins size={16} /> Game Pot: {gamePot.toLocaleString()} sats</div>
+          <div className="pot-title"><Coins size={16} /> Escrow: {gamePot.toLocaleString()} sats (both bonds)</div>
           <div className="pot-details">
-            <div>Your misses: {myMisses} × {missSats || '?'} sats</div>
-            <div>Opponent misses: {opponentMisses} × {missSats || '?'} sats</div>
-          </div>
-          <div className="pot-split">
             {winner === 'player' ? (
-              <>
-                <div className="winner-reward"><Trophy size={14} /> You get: {Math.floor(gamePot * 0.8).toLocaleString()} sats (80%)</div>
-                <div className="platform-cut"><Landmark size={14} /> Platform keeps: {Math.ceil(gamePot * 0.2).toLocaleString()} sats (20%)</div>
-              </>
+              <div className="winner-reward"><Trophy size={14} /> You earned from {opponentName}'s bond based on hits landed. Settlement on-chain.</div>
             ) : (
-              <>
-                <div className="loser-result">You get: 0 sats</div>
-                <div className="winner-info"><Trophy size={14} /> {opponentName} gets: {Math.floor(gamePot * 0.8).toLocaleString()} sats</div>
-                <div className="platform-cut"><Landmark size={14} /> Platform keeps: {Math.ceil(gamePot * 0.2).toLocaleString()} sats</div>
-              </>
+              <div className="loser-result">Hits against you were debited from your bond. Unused bond refunded (unless forfeit).</div>
             )}
           </div>
         </div>
@@ -469,7 +458,7 @@ export function GameOverModal(props: GameOverModalProps) {
 
         <div className="settlement-notice">
           <Clock size={14} className="icon-inline" />
-          <span>Funds are being settled on-chain. Your balance may take a few minutes to update while transactions confirm.</span>
+          <span>Funds are being settled on-chain. Your balance may take a few minutes to update while the settlement transaction confirms.</span>
         </div>
 
         <button className="btn btn-primary" onClick={onPlayAgain}><RefreshCw size={14} /> Play Again</button>
@@ -495,11 +484,12 @@ export function RulesModal({ onClose }: RulesModalProps) {
         <p>Eliminate all enemy sheep before they eliminate yours!</p>
         <h3>On-Chain Payments</h3>
         <ul>
-          <li><Wind size={14} className="icon-inline" /> Miss: Your wallet pays the escrow pot</li>
-          <li><Flame size={14} className="icon-inline" /> Hit: Defender's wallet pays the shooter directly</li>
-          <li><Trophy size={14} className="icon-inline" /> Winner: Gets 80% of the escrow pot</li>
-          <li><Landmark size={14} className="icon-inline" /> Platform: Gets remaining 20%</li>
-          <li><Pause size={14} className="icon-inline" /> Low funds: 60 seconds to add funds or forfeit</li>
+          <li><Coins size={14} className="icon-inline" /> Bond deposit: Each player deposits a bond (10 × hit amount) to game escrow at match start. <strong>One signature per game, upfront.</strong></li>
+          <li><Wind size={14} className="icon-inline" /> Miss: Free — nothing happens.</li>
+          <li><Flame size={14} className="icon-inline" /> Hit: The hit amount is debited from the defender's bond (server ledger — no mid-game signatures).</li>
+          <li><Trophy size={14} className="icon-inline" /> End of game: Escrow settles — each player gets unused bond + earned hits; platform takes a small cut of earnings.</li>
+          <li><Landmark size={14} className="icon-inline" /> Forfeit / disconnect timeout: You lose your entire bond to the opponent.</li>
+          <li><Clock size={14} className="icon-inline" /> Turn timer: 60 seconds. Last 10 seconds shown as big countdown. Timing out = you lose (but keep unused bond).</li>
         </ul>
         <h3>4 Wallets</h3>
         <ul>

@@ -34,7 +34,7 @@ import {
 import { bsvPriceService, bsvWalletService, fetchBalance, isEmbedded, bridgeGetAddress, bridgeGetBalance, bridgeGetUsername, bridgeSignTransaction } from '../services';
 
 // Hooks
-import { useMultiplayer, MultiplayerCallbacks, PaymentRequest } from '../hooks';
+import { useMultiplayer, MultiplayerCallbacks } from '../hooks';
 import { useGameSounds, soundManager } from '../hooks/useSounds';
 import { useGameState } from '../hooks/useGameState';
 import { useLobbyState } from '../hooks/useLobbyState';
@@ -48,12 +48,15 @@ import {
   ConnectScreen,
   LobbyScreen,
   MatchmakingScreen,
-  PausedModal,
   GameOverModal,
   RulesModal,
   LeaderboardModal,
   IntroPage,
 } from './GameScreens';
+import FundingScreen from './FundingScreen';
+import CountdownOverlay from './CountdownOverlay';
+import DisclaimerModal, { hasAcknowledgedDisclaimer } from './DisclaimerModal';
+import HitLogPanel from './HitLogPanel';
 
 import ThreeArena from './ThreeArena';
 
@@ -120,9 +123,10 @@ export default function HerdswackerGame() {
   const [floatingTexts, setFloatingTexts] = useState<any[]>([]);
   const [screenShake, setScreenShake] = useState(false);
 
-  // Pause/funds
-  const [fundsCountdown, setFundsCountdown] = useState(0);
-  const fundsTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Funding phase
+  const [fundingStartedAt, setFundingStartedAt] = useState<number>(0);
+  const [fundingError, setFundingError] = useState<string>('');
+  const [showDisclaimer, setShowDisclaimer] = useState<boolean>(() => !hasAcknowledgedDisclaimer());
 
   // PIN state
   const [needsPin, setNeedsPin] = useState(false);
@@ -141,14 +145,35 @@ export default function HerdswackerGame() {
   // MULTIPLAYER CALLBACKS
   // ============================================================================
   const multiplayerCallbacks: MultiplayerCallbacks = {
-    onMatchFound: (data) => {
+    onMatchFound: (_data) => {
       gameState.resetBoards();
       lobby.clearChallenges();
+      setFundingStartedAt(Date.now());
+      setFundingError('');
 
       if (!embeddedMode && privateKey) {
         bsvWalletService.connect(privateKey.toWif()).catch(console.error);
       }
       playMenuMusic();
+    },
+
+    onFundingProgress: (_data) => {
+      // UI reads myFunded / opponentFunded from hook; just refresh balance
+      refreshBalance();
+    },
+
+    onFundingComplete: (_data) => {
+      setFundingError('');
+      // Phase switches to 'placement' inside useMultiplayer; no action here.
+    },
+
+    onFundingCancelled: ({ reason }) => {
+      setFundingError(reason || 'Funding cancelled');
+      stopMusic();
+    },
+
+    onFundingError: ({ error }) => {
+      setFundingError(error || 'Bond deposit failed');
     },
 
     onOpponentReady: () => {},
@@ -159,10 +184,10 @@ export default function HerdswackerGame() {
       if (!embeddedMode && privateKey) {
         bsvWalletService.connect(privateKey.toWif()).catch(console.error);
       }
-      playBattleMusic();
+      if (gs.phase === 'playing') playBattleMusic();
     },
 
-    onShotResult: ({ position, result, amountSats, pot, opponentSheepRemaining }) => {
+    onShotResult: ({ position, result }) => {
       const key = `${position.row}-${position.col}`;
       if (result === 'hit') {
         gameState.setOpponentArena(prev => ({ ...prev, [key]: CELL_HIT }));
@@ -174,7 +199,7 @@ export default function HerdswackerGame() {
       }
     },
 
-    onOpponentShot: ({ position, result, pot, sheepRemaining }) => {
+    onOpponentShot: ({ position, result }) => {
       const key = `${position.row}-${position.col}`;
       if (result === 'hit') {
         gameState.setOpponentShots(prev => ({ ...prev, [key]: CELL_HIT }));
@@ -185,81 +210,23 @@ export default function HerdswackerGame() {
       }
     },
 
-    onPaymentRequired: async (payment: PaymentRequest) => {
-      setIsProcessing(true);
-      try {
-        let result: { success: boolean; rawTxHex?: string; error?: string };
-
-        if (embeddedMode) {
-          const label = payment.type === 'miss' ? 'MISS_FEE' : 'HIT_REWARD';
-          result = await bridgeSignTransaction(
-            payment.toAddress, payment.amount,
-            JSON.stringify({ app: 'FLOCKWARS', action: label, game: multiplayer.gameId.substring(0, 8) }),
-          );
-        } else {
-          if (!bsvWalletService.isConnected() && privateKey) {
-            await bsvWalletService.connect(privateKey.toWif());
-          }
-          result = await bsvWalletService.sendGamePayment(
-            payment.toAddress,
-            payment.amount,
-            multiplayer.gameId,
-            payment.type,
-          );
-        }
-
-        if (result.success && result.rawTxHex) {
-          multiplayer.submitPayment(result.rawTxHex);
-          const label = payment.type === 'miss' ? `Miss fee → Escrow` : `Hit reward → Shooter`;
-          gameState.addTransaction(-payment.amount, `${label} (${payment.amount} sats)`, 'pending');
-        } else {
-          multiplayer.clearPendingPayment();
-          multiplayer.setMessage(`Payment failed: ${result.error}`);
-        }
-      } catch (error: any) {
-        multiplayer.clearPendingPayment();
-        multiplayer.setMessage(`Payment error: ${error.message}`);
-      }
-      setIsProcessing(false);
-      refreshBalance();
-    },
-
-    onPaymentConfirmed: (data) => {
-      gameState.setTransactions(prev => prev.map(tx =>
-        tx.txid === 'pending' ? { ...tx, txid: data.txid } : tx
-      ));
-      refreshBalance();
-    },
-
-    onFundsNeeded: (data) => {
-      setFundsCountdown(Math.ceil(data.timeoutMs / 1000));
-      if (fundsTimerRef.current) clearInterval(fundsTimerRef.current);
-      fundsTimerRef.current = setInterval(() => {
-        setFundsCountdown(prev => {
-          if (prev <= 1) {
-            if (fundsTimerRef.current) clearInterval(fundsTimerRef.current);
-            return 0;
-          }
-          return prev - 1;
-        });
-      }, 1000);
-    },
-
     onTurnChange: () => {},
+    onTurnCountdown: () => { /* overlay reads turnSecondsLeft from hook */ },
 
-    onGameOver: ({ winner: winnerRole, pot, winnerPayout, settleTxid, message }) => {
-      if (fundsTimerRef.current) clearInterval(fundsTimerRef.current);
-      setFundsCountdown(0);
+    onGameOver: ({ winner: winnerRole, yourPayout, settleTxid, forfeited }) => {
       stopMusic();
-
       const playerWon = winnerRole === multiplayer.myRoleRef.current;
-      if (playerWon && winnerPayout > 0) {
-        gameState.addTransaction(winnerPayout, `Winner reward! (${winnerPayout} sats)`, settleTxid);
+      if (playerWon && yourPayout > 0) {
+        gameState.addTransaction(yourPayout, `Winner payout (${yourPayout} sats)`, settleTxid || 'pending');
         playVictory();
       } else if (playerWon) {
         playVictory();
       } else {
-        gameState.addTransaction(0, `Defeat`);
+        gameState.addTransaction(
+          yourPayout, // could be > 0 on non-forfeit loss (bond refund)
+          forfeited ? `Forfeit — bond lost` : `Loss — refund ${yourPayout} sats`,
+          settleTxid || '',
+        );
         playDefeat();
       }
       refreshBalance();
@@ -301,7 +268,6 @@ export default function HerdswackerGame() {
 
     return () => {
       clearInterval(priceInterval);
-      if (fundsTimerRef.current) clearInterval(fundsTimerRef.current);
     };
   }, []);
 
@@ -474,12 +440,8 @@ export default function HerdswackerGame() {
   // ============================================================================
   // GAME ACTIONS
   // ============================================================================
-  const handleOpponentCellClick = async (row: number, col: number, event: React.MouseEvent) => {
+  const handleOpponentCellClick = async (row: number, col: number, _event: React.MouseEvent) => {
     if (multiplayer.gamePhase !== 'playing' || multiplayer.currentTurn !== 'player' || isProcessing) return;
-    if (multiplayer.pendingPayment) {
-      multiplayer.setMessage('Complete pending payment first!');
-      return;
-    }
 
     const key = `${row}-${col}`;
     if (gameState.playerShots[key]) {
@@ -510,16 +472,49 @@ export default function HerdswackerGame() {
     multiplayer.resetGame();
     gameState.resetBoards();
     lobby.clearChallenges();
-    setFundsCountdown(0);
-    if (fundsTimerRef.current) clearInterval(fundsTimerRef.current);
     stopMusic();
   };
 
-  const handleFundsAdded = async () => {
-    await refreshBalance();
-    multiplayer.notifyFundsAdded();
-    multiplayer.setMessage('Checking balance...');
-  };
+  // Build + sign + emit the bond deposit tx. Handles embedded (Alunel bridge)
+  // and local-wallet modes.
+  const handleRequestBondDeposit = useCallback(async () => {
+    if (!multiplayer.escrowAddress || multiplayer.bondSats <= 0) {
+      throw new Error('Missing escrow address or bond amount');
+    }
+
+    let result: { success: boolean; rawTxHex?: string; error?: string };
+
+    if (embeddedMode) {
+      result = await bridgeSignTransaction(
+        multiplayer.escrowAddress,
+        multiplayer.bondSats,
+        JSON.stringify({
+          app: 'FLOCKWARS',
+          action: 'BOND_DEPOSIT',
+          game: multiplayer.gameId.substring(0, 8),
+        }),
+      );
+    } else {
+      if (!bsvWalletService.isConnected() && privateKey) {
+        await bsvWalletService.connect(privateKey.toWif());
+      }
+      // Reuse sendGamePayment — returns rawTxHex. We repurpose 'miss' type
+      // for the OP_RETURN label but override via a bond-specific memo.
+      result = await bsvWalletService.sendGamePayment(
+        multiplayer.escrowAddress,
+        multiplayer.bondSats,
+        multiplayer.gameId,
+        'miss', // label is cosmetic; server verifies by amount + address
+      );
+    }
+
+    if (!result.success || !result.rawTxHex) {
+      throw new Error(result.error || 'Failed to build bond deposit tx');
+    }
+
+    multiplayer.fundGame(result.rawTxHex);
+    refreshBalance();
+  }, [multiplayer, embeddedMode, privateKey]);
 
   const fetchLeaderboard = async () => {
     try {
@@ -566,7 +561,7 @@ export default function HerdswackerGame() {
 
     const handleCellClick = isPlayerArena
       ? (row: number, col: number) => {
-          if (multiplayer.gamePhase === 'setup') {
+          if (multiplayer.gamePhase === 'placement') {
             const key = `${row}-${col}`;
             const cell = gameState.playerArena[key] ?? CELL_EMPTY;
             if (gameState.validCells.has(key) || cell === CELL_SHEEP) {
@@ -613,9 +608,9 @@ export default function HerdswackerGame() {
       </div>
       {currentTierDef && (
         <div className="fee-notice">
-          <span><Wind size={14} className="icon-inline" /> Miss: {currentTierDef.missCents}¢ → Escrow Pot</span>
-          <span><Flame size={14} className="icon-inline" /> Hit: {currentTierDef.hitCents}¢ from defender</span>
-          <span><Trophy size={14} className="icon-inline" /> Winner: 80% pot</span>
+          <span><Wind size={14} className="icon-inline" /> Misses are free</span>
+          <span><Flame size={14} className="icon-inline" /> Hit: {currentTierDef.hitCents}¢ from opponent's bond</span>
+          <span><Trophy size={14} className="icon-inline" /> One upfront bond — zero in-game signatures</span>
         </div>
       )}
     </div>
@@ -638,7 +633,7 @@ export default function HerdswackerGame() {
   // RENDER - MAIN GAME
   // ============================================================================
   return (
-    <div className={`game-container ${isProcessing ? 'processing' : ''} ${screenShake ? 'screen-shake' : ''} ${multiplayer.currentTurn !== 'player' ? 'opponent-turn' : ''} ${(multiplayer.gamePhase === 'connect' || multiplayer.gamePhase === 'lobby' || multiplayer.gamePhase === 'setup' || multiplayer.gamePhase === 'playing' || multiplayer.gamePhase === 'gameover') ? 'has-bg-image' : ''}`}>
+    <div className={`game-container ${isProcessing ? 'processing' : ''} ${screenShake ? 'screen-shake' : ''} ${multiplayer.currentTurn !== 'player' ? 'opponent-turn' : ''} ${(multiplayer.gamePhase === 'connect' || multiplayer.gamePhase === 'lobby' || multiplayer.gamePhase === 'placement' || multiplayer.gamePhase === 'playing' || multiplayer.gamePhase === 'gameover' || multiplayer.gamePhase === 'funding') ? 'has-bg-image' : ''}`}>
 
 
 
@@ -770,19 +765,36 @@ export default function HerdswackerGame() {
         <MatchmakingScreen selectedTier={selectedTier} onCancel={multiplayer.cancelMatchmaking} />
       )}
 
-      {/* Paused */}
-      {multiplayer.gamePhase === 'paused' && (
-        <PausedModal
-          pauseMessage={multiplayer.pauseMessage}
-          fundsCountdown={fundsCountdown}
-          walletAddress={walletAddress}
-          onFundsAdded={handleFundsAdded}
-          onForfeit={() => multiplayer.forfeit()}
+      {/* Funding — both players must deposit bond */}
+      {multiplayer.gamePhase === 'funding' && (
+        <FundingScreen
+          opponentName={multiplayer.opponentName}
+          escrowAddress={multiplayer.escrowAddress}
+          bondSats={multiplayer.bondSats}
+          hitSats={multiplayer.hitSats}
+          bsvPrice={multiplayer.bsvPrice || bsvPrice}
+          myFunded={multiplayer.myFunded}
+          opponentFunded={multiplayer.opponentFunded}
+          fundingTimeoutMs={multiplayer.fundingTimeoutMs}
+          bondStartedAt={fundingStartedAt}
+          onRequestDeposit={handleRequestBondDeposit}
+          onCancel={handleResetGame}
+          errorMessage={fundingError}
         />
       )}
 
-      {/* Setup & Playing */}
-      {(multiplayer.gamePhase === 'setup' || multiplayer.gamePhase === 'playing' || multiplayer.gamePhase === 'gameover') && (
+      {/* Countdown overlay — last 10 seconds of active turn */}
+      {multiplayer.gamePhase === 'playing' && multiplayer.currentTurn === 'player' && (
+        <CountdownOverlay secondsLeft={multiplayer.turnSecondsLeft} />
+      )}
+
+      {/* First-entry disclaimer */}
+      {showDisclaimer && (
+        <DisclaimerModal onAcknowledge={() => setShowDisclaimer(false)} />
+      )}
+
+      {/* Placement & Playing */}
+      {(multiplayer.gamePhase === 'placement' || multiplayer.gamePhase === 'playing' || multiplayer.gamePhase === 'gameover') && (
         <>
           <BattleBackground mood={multiplayer.currentTurn === 'player' ? 'player' : multiplayer.gamePhase === 'playing' ? 'opponent' : 'idle'} />
           
@@ -810,10 +822,10 @@ export default function HerdswackerGame() {
 
             <div className="game-area">
               {renderArena(true)}
-              {multiplayer.gamePhase !== 'setup' && renderArena(false)}
+              {multiplayer.gamePhase !== 'placement' && renderArena(false)}
 
               <div className="side-panel">
-                {multiplayer.gamePhase === 'setup' && (
+                {multiplayer.gamePhase === 'placement' && (
                   <div className="panel-section">
                     <h4><ShieldCheck size={18} /> Place Your Herds</h4>
                     <div className="placement-info">
@@ -860,24 +872,10 @@ export default function HerdswackerGame() {
                 <div className="panel-section">
                   <h4><CircleDollarSign size={18} /> Game Economics</h4>
                   <div className="economics">
-                    {multiplayer.missSats > 0 ? (
-                      <>
-                        <div><Wind size={14} className="icon-inline" /> Miss: <span className="cost">-{multiplayer.missSats} sats <ArrowRight size={12} /> Escrow</span></div>
-                        <div><Flame size={14} className="icon-inline" /> Hit: <span className="cost">-{multiplayer.hitSats} sats from defender</span></div>
-                      </>
-                    ) : (
-                      <>
-                        <div><Wind size={14} className="icon-inline" /> Miss: <span className="cost">{currentTierDef?.missCents}¢ <ArrowRight size={12} /> Escrow</span></div>
-                        <div><Flame size={14} className="icon-inline" /> Hit: <span className="cost">{currentTierDef?.hitCents}¢ from defender</span></div>
-                      </>
-                    )}
-                    <div><Trophy size={14} className="icon-inline" /> Win: <span className="reward">80% of pot</span></div>
+                    <div><Wind size={14} className="icon-inline" /> Misses are free</div>
+                    <div><Flame size={14} className="icon-inline" /> Hit: <span className="cost">{multiplayer.hitSats > 0 ? `${multiplayer.hitSats.toLocaleString()} sats` : `${currentTierDef?.hitCents}¢`} from opponent's bond</span></div>
+                    <div><Trophy size={14} className="icon-inline" /> Bond: <span className="reward">{multiplayer.bondSats.toLocaleString()} sats each</span></div>
                   </div>
-                  {multiplayer.gamePot > 0 && (
-                    <div className="current-pot">
-                      <Coins size={16} /> Current Pot: {multiplayer.gamePot.toLocaleString()} sats
-                    </div>
-                  )}
                   {multiplayer.escrowAddress && (
                     <div className="escrow-address" onClick={() => navigator.clipboard.writeText(multiplayer.escrowAddress)} title="Click to copy">
                       <span><Lock size={12} /> Escrow: {multiplayer.escrowAddress.slice(0, 8)}...{multiplayer.escrowAddress.slice(-6)}</span>
@@ -886,6 +884,18 @@ export default function HerdswackerGame() {
                     </div>
                   )}
                 </div>
+
+                {/* Hit log — visible during playing/gameover */}
+                {multiplayer.hitLog.length > 0 && multiplayer.gamePhase !== 'placement' && (
+                  <div className="panel-section">
+                    <HitLogPanel
+                      log={multiplayer.hitLog}
+                      myRole={multiplayer.myRole}
+                      myName={username || 'You'}
+                      opponentName={multiplayer.opponentName}
+                    />
+                  </div>
+                )}
 
                 {gameState.transactions.length > 0 && (
                   <div className="panel-section">
@@ -916,10 +926,10 @@ export default function HerdswackerGame() {
         <GameOverModal
           winner={multiplayer.winner}
           message={multiplayer.message}
-          gamePot={multiplayer.gamePot}
+          gamePot={multiplayer.bondSats * 2}
           myMisses={multiplayer.myMisses}
           opponentMisses={multiplayer.opponentMisses}
-          missSats={multiplayer.missSats}
+          missSats={0}
           opponentName={multiplayer.opponentName}
           balance={balance}
           onPlayAgain={handleResetGame}
