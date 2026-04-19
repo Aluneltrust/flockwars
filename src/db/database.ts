@@ -57,8 +57,47 @@ export async function initDatabase(): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_games_p1 ON games(player1_address);
     CREATE INDEX IF NOT EXISTS idx_games_p2 ON games(player2_address);
     CREATE INDEX IF NOT EXISTS idx_games_winner ON games(winner_address);
+
+    CREATE TABLE IF NOT EXISTS shots (
+      id           BIGSERIAL PRIMARY KEY,
+      game_id      TEXT NOT NULL,
+      shooter_slot TEXT NOT NULL,
+      shooter_addr TEXT NOT NULL,
+      row_         INTEGER NOT NULL,
+      col_         INTEGER NOT NULL,
+      result       TEXT NOT NULL,
+      sats_charged BIGINT NOT NULL DEFAULT 0,
+      fired_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_shots_game ON shots(game_id);
   `);
   console.log('✅ Database initialized');
+}
+
+export async function recordShot(
+  gameId: string, shooterSlot: 'player1' | 'player2', shooterAddr: string,
+  row: number, col: number, result: 'hit' | 'miss', satsCharged: number,
+): Promise<void> {
+  try {
+    await getPool().query(
+      `INSERT INTO shots (game_id, shooter_slot, shooter_addr, row_, col_, result, sats_charged)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [gameId, shooterSlot, shooterAddr, row, col, result, satsCharged],
+    );
+  } catch (err) {
+    // Best-effort logging — don't block gameplay on DB hiccup
+    console.warn('recordShot failed:', (err as any)?.message);
+  }
+}
+
+export async function getShotsForGame(gameId: string) {
+  const result = await getPool().query(
+    `SELECT shooter_slot, shooter_addr, row_ AS row, col_ AS col, result,
+            sats_charged, fired_at
+     FROM shots WHERE game_id=$1 ORDER BY id ASC`,
+    [gameId],
+  );
+  return result.rows;
 }
 
 // ============================================================================

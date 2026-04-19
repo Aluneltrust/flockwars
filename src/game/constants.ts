@@ -5,23 +5,25 @@
 export const MAX_SHEEP = 10;
 
 // ============================================================================
-// STAKE TIERS (costs in cents, converted to sats at runtime)
+// STAKE TIERS — costs in cents, converted to sats at runtime
+// Only hitCents is charged. Misses are free. Each player deposits an upfront
+// bond of MAX_SHEEP × hitCents to escrow — this covers their maximum possible
+// hit liability. Server debits the bond internally on each hit (no tx).
 // ============================================================================
 
 export interface StakeTierDef {
-  tier: number;        // ID (1, 5, 10, 25, 50, 75, 100)
+  tier: number;        // ID (1, 5, 10, 25, 50, 100)
   name: string;
-  missCents: number;   // shooter pays escrow on miss
-  hitCents: number;    // defender pays shooter on hit
+  hitCents: number;    // debited from defender's bond on hit
 }
 
 export const STAKE_TIERS: StakeTierDef[] = [
-  { tier: 1,   name: 'Penny',    missCents: 0.5,  hitCents: 1   },
-  { tier: 5,   name: 'Nickel',   missCents: 2.5,  hitCents: 5   },
-  { tier: 10,  name: 'Dime',     missCents: 5,    hitCents: 10  },
-  { tier: 25,  name: 'Quarter',  missCents: 12.5, hitCents: 25  },
-  { tier: 50,  name: 'Half',     missCents: 25,   hitCents: 50  },
-  { tier: 100, name: 'Dollar',   missCents: 50,   hitCents: 100 },
+  { tier: 1,   name: 'Penny',    hitCents: 1   },
+  { tier: 5,   name: 'Nickel',   hitCents: 5   },
+  { tier: 10,  name: 'Dime',     hitCents: 10  },
+  { tier: 25,  name: 'Quarter',  hitCents: 25  },
+  { tier: 50,  name: 'Half',     hitCents: 50  },
+  { tier: 100, name: 'Dollar',   hitCents: 100 },
 ];
 
 export function getTierByValue(tier: number): StakeTierDef | undefined {
@@ -40,15 +42,20 @@ export function centsToSats(cents: number, bsvPriceUsd: number): number {
 }
 
 // ============================================================================
-// BALANCE REQUIREMENTS
+// BOND CALCULATION — worst-case hit liability per player
 // ============================================================================
-// Max 27 misses (37 cells - 10 sheep) + all 10 sheep can be hit
-// Player needs: (27 × missCents) + (10 × hitCents) + TX fee buffer
 
+export function getHitBondCents(tier: StakeTierDef): number {
+  return MAX_SHEEP * tier.hitCents;
+}
+
+export function getHitBondSats(tier: StakeTierDef, bsvPriceUsd: number): number {
+  return centsToSats(getHitBondCents(tier), bsvPriceUsd);
+}
+
+// Player needs bond + small fee buffer
 export function getMinBalanceCents(tier: StakeTierDef): number {
-  const maxMissCost = 27 * tier.missCents;
-  const maxHitCost = MAX_SHEEP * tier.hitCents;
-  return Math.ceil((maxMissCost + maxHitCost) * 1.1); // 10% buffer
+  return Math.ceil(getHitBondCents(tier) * 1.05); // 5% for tx fee
 }
 
 export function getMinBalanceSats(tier: StakeTierDef, bsvPriceUsd: number): number {
@@ -61,13 +68,13 @@ export function getMinBalanceSats(tier: StakeTierDef, bsvPriceUsd: number): numb
 
 export const ARENA_ROWS = [0, 1, 2, 3, 4, 5, 6];
 export const ARENA_COLS: Record<number, number[]> = {
-  0: [3, 4, 5, 6],       // 4
-  1: [2, 3, 4, 5, 6],    // 5
-  2: [1, 2, 3, 4, 5, 6], // 6
-  3: [0, 1, 2, 3, 4, 5, 6], // 7
-  4: [1, 2, 3, 4, 5, 6], // 6
-  5: [2, 3, 4, 5, 6],    // 5
-  6: [3, 4, 5, 6],       // 4 = 37 total
+  0: [3, 4, 5, 6],
+  1: [2, 3, 4, 5, 6],
+  2: [1, 2, 3, 4, 5, 6],
+  3: [0, 1, 2, 3, 4, 5, 6],
+  4: [1, 2, 3, 4, 5, 6],
+  5: [2, 3, 4, 5, 6],
+  6: [3, 4, 5, 6],
 };
 
 export function isValidCell(row: number, col: number): boolean {
@@ -101,7 +108,7 @@ export function cellKey(row: number, col: number): string {
 // HERD VALIDATION — connected components of sizes [1, 2, 3, 4]
 // ============================================================================
 
-export const HERD_SIZES = [1, 2, 3, 4]; // total = 10
+export const HERD_SIZES = [1, 2, 3, 4];
 
 export function validateSheepPositions(
   positions: { row: number; col: number }[]

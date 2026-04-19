@@ -1,9 +1,12 @@
 // ============================================================================
-// GAME MANAGER — Server-authoritative, client-pays model
+// GAME MANAGER — Bond + Hit Ledger model
 // ============================================================================
-// Server validates all game logic.
-// Players keep their funds — only send TXs on miss (→ escrow) or hit (→ shooter).
-// Server verifies raw TX hex locally before broadcasting and applying results.
+// 1. Players deposit one upfront bond at match start (MAX_SHEEP × hitSats)
+// 2. During gameplay: zero transactions. Server tracks hits in an in-memory
+//    ledger and emits events. Misses are free.
+// 3. Game end: one settlement tx distributes escrow based on the ledger.
+//    Forfeit / disconnect-timeout → forfeiter gets 0, opponent + platform
+//    split the entire escrow.
 // ============================================================================
 
 import { v4 as uuidv4 } from 'uuid';
@@ -11,21 +14,35 @@ import {
   MAX_SHEEP,
   StakeTierDef,
   getTierByValue,
-  getMinBalanceSats,
+  getHitBondSats,
   centsToSats,
   validateSheepPositions,
   isValidCell,
   cellKey,
 } from './constants';
-import { fetchBalance, priceService } from '../wallet/bsvService';
+import { priceService } from '../wallet/bsvService';
 
 // ============================================================================
 // TYPES
 // ============================================================================
 
-export type GamePhase = 'setup' | 'playing' | 'paused' | 'gameover';
+export type GamePhase = 'setup' | 'funding' | 'placement' | 'playing' | 'gameover';
 export type PlayerSlot = 'player1' | 'player2';
-export type GameEndReason = 'all_sheep_sunk' | 'disconnect' | 'forfeit' | 'timeout' | 'insufficient_funds';
+export type GameEndReason =
+  | 'all_sheep_sunk'
+  | 'disconnect'
+  | 'forfeit'
+  | 'timeout'
+  | 'funding_timeout';
+
+export interface HitLogEntry {
+  shooter: PlayerSlot;
+  row: number;
+  col: number;
+  result: 'hit' | 'miss';
+  satsCharged: number; // hitSats for hits, 0 for misses
+  ts: number;
+}
 
 export interface PlayerState {
   socketId: string;
@@ -36,8 +53,11 @@ export interface PlayerState {
   shotsReceived: Map<string, 'hit' | 'miss'>;
   sheepRemaining: number;
   shotsFired: number;
-  hits: number;
-  misses: number;
+  hits: number;   // hits this player LANDED on opponent
+  misses: number; // misses this player fired
+  hitsReceived: number; // opponent's hits on this player's sheep
+  funded: boolean;      // deposited bond
+  fundTxid: string | null;
   connected: boolean;
   disconnectedAt: number | null;
 }
@@ -46,31 +66,17 @@ export interface GameState {
   id: string;
   phase: GamePhase;
   tier: StakeTierDef;
-  missSats: number;          // locked at game start
-  hitSats: number;           // locked at game start
+  hitSats: number;            // sats charged per hit
+  bondSats: number;           // upfront deposit per player (MAX_SHEEP × hitSats)
   bsvPriceAtStart: number;
   currentTurn: PlayerSlot;
   player1: PlayerState;
   player2: PlayerState;
-  pot: number;               // accumulated miss sats (held in escrow)
-  // Pause state (when player needs to add funds)
-  pausedFor: PlayerSlot | null;
-  pausedAt: number | null;
-  pauseTimeoutMs: number;    // 60s to add funds
-  pauseReason: string | null;
-  // Pending TX verification
-  pendingShot: {
-    shooter: PlayerSlot;
-    row: number;
-    col: number;
-    isHit: boolean;
-    requiredTxType: 'miss' | 'hit';
-    requiredAmount: number;
-    requiredTo: string;       // escrow address (miss) or shooter address (hit)
-    requiredFrom: PlayerSlot; // who must send the TX
-  } | null;
+  hitLog: HitLogEntry[];      // every shot, in order
   // Timing
   createdAt: number;
+  fundingStartedAt: number | null;
+  fundingTimeoutMs: number;
   startedAt: number | null;
   endedAt: number | null;
   endReason: GameEndReason | null;
@@ -82,25 +88,25 @@ export interface GameState {
 export interface ShotResolution {
   position: { row: number; col: number };
   result: 'hit' | 'miss';
-  // Who must pay, how much, to whom
-  payer: PlayerSlot;         // who sends the TX
-  payerAddress: string;
-  payeeAddress: string;      // escrow (miss) or shooter (hit)
-  amountSats: number;
-  // Game info
+  shooter: PlayerSlot;
+  satsCharged: number; // hitSats on hit, 0 on miss
   defenderSheepRemaining: number;
-  pot: number;
+  defenderHitsReceived: number;
+  hitLogLen: number;
 }
 
 export interface GameOverResult {
   winner: PlayerSlot;
   loser: PlayerSlot;
   reason: GameEndReason;
-  pot: number;
-  winnerPayout: number;
-  platformCut: number;
+  forfeited: boolean; // true if loser forfeits entire bond
+  bondSats: number;
+  hitSats: number;
+  p1HitsReceived: number;
+  p2HitsReceived: number;
   winnerAddress: string;
   loserAddress: string;
+  hitLog: HitLogEntry[];
 }
 
 // ============================================================================
@@ -111,21 +117,20 @@ export class GameManager {
   private games = new Map<string, GameState>();
   private playerToGame = new Map<string, string>();
   private turnTimers = new Map<string, NodeJS.Timeout>();
-  private pauseTimers = new Map<string, NodeJS.Timeout>();
-  private disconnectTimers = new Map<string, NodeJS.Timeout>(); // gameId:slot → timer
+  private fundingTimers = new Map<string, NodeJS.Timeout>();
+  private disconnectTimers = new Map<string, NodeJS.Timeout>();
 
-  private readonly TURN_TIMEOUT_MS = 90_000;     // 90s per turn
-  private readonly PAUSE_TIMEOUT_MS = 60_000;     // 60s to add funds
-  private readonly RECONNECT_GRACE_MS = 120_000;  // 2 minutes to reconnect
+  readonly TURN_TIMEOUT_MS = 60_000;          // 60s per turn
+  readonly FUNDING_TIMEOUT_MS = 180_000;      // 3 min to fund bond
+  readonly RECONNECT_GRACE_MS = 120_000;      // 2 min reconnect
 
-  // Callbacks for socket layer
+  // Socket-layer callbacks
   onTurnTimeout: ((gameId: string, winner: PlayerSlot, loser: PlayerSlot) => void) | null = null;
-  onPauseTimeout: ((gameId: string, winner: PlayerSlot, loser: PlayerSlot) => void) | null = null;
-  onFundsNeeded: ((gameId: string, slot: PlayerSlot, amountNeeded: number) => void) | null = null;
+  onFundingTimeout: ((gameId: string) => void) | null = null;
   onDisconnectTimeout: ((gameId: string, winner: PlayerSlot, loser: PlayerSlot) => void) | null = null;
 
   // ==========================================================================
-  // CREATE GAME
+  // CREATE GAME — starts in 'funding' phase
   // ==========================================================================
 
   async createGame(
@@ -137,28 +142,30 @@ export class GameManager {
     if (!tier) return null;
 
     const bsvPrice = await priceService.getPrice();
-    const missSats = centsToSats(tier.missCents, bsvPrice);
     const hitSats = centsToSats(tier.hitCents, bsvPrice);
+    const bondSats = getHitBondSats(tier, bsvPrice);
     const gameId = uuidv4();
 
     const mkPlayer = (sid: string, addr: string, name: string): PlayerState => ({
       socketId: sid, address: addr, username: name,
       sheepPositions: new Set(), sheepReady: false,
       shotsReceived: new Map(), sheepRemaining: MAX_SHEEP,
-      shotsFired: 0, hits: 0, misses: 0,
+      shotsFired: 0, hits: 0, misses: 0, hitsReceived: 0,
+      funded: false, fundTxid: null,
       connected: true, disconnectedAt: null,
     });
 
     const game: GameState = {
-      id: gameId, phase: 'setup', tier,
-      missSats, hitSats, bsvPriceAtStart: bsvPrice,
+      id: gameId, phase: 'funding', tier,
+      hitSats, bondSats, bsvPriceAtStart: bsvPrice,
       currentTurn: Math.random() < 0.5 ? 'player1' : 'player2',
       player1: mkPlayer(p1Sid, p1Addr, p1Name),
       player2: mkPlayer(p2Sid, p2Addr, p2Name),
-      pot: 0,
-      pausedFor: null, pausedAt: null, pauseTimeoutMs: this.PAUSE_TIMEOUT_MS, pauseReason: null,
-      pendingShot: null,
-      createdAt: Date.now(), startedAt: null, endedAt: null,
+      hitLog: [],
+      createdAt: Date.now(),
+      fundingStartedAt: Date.now(),
+      fundingTimeoutMs: this.FUNDING_TIMEOUT_MS,
+      startedAt: null, endedAt: null,
       endReason: null, winner: null,
       turnStartedAt: 0, turnTimeoutMs: this.TURN_TIMEOUT_MS,
     };
@@ -166,24 +173,60 @@ export class GameManager {
     this.games.set(gameId, game);
     this.playerToGame.set(p1Sid, gameId);
     this.playerToGame.set(p2Sid, gameId);
+    this.startFundingTimer(game);
     return game;
   }
 
   // ==========================================================================
-  // BALANCE CHECK (pre-game and before each turn)
+  // FUNDING — both players must deposit their bond before the game starts
   // ==========================================================================
 
-  async checkPlayerBalance(address: string, requiredSats: number): Promise<{
-    sufficient: boolean;
-    balance: number;
-    needed: number;
-  }> {
-    const balance = await fetchBalance(address);
-    return {
-      sufficient: balance >= requiredSats,
-      balance,
-      needed: Math.max(0, requiredSats - balance),
-    };
+  /**
+   * Mark a player as funded. Returns whether both players are now funded.
+   * Verification of the actual tx (correct amount → correct escrow address)
+   * happens in the socket handler via verifyAndBroadcastTx before this is called.
+   */
+  markFunded(socketId: string, txid: string): {
+    success: boolean;
+    error?: string;
+    bothFunded?: boolean;
+    game?: GameState;
+  } {
+    const game = this.getGameBySocket(socketId);
+    if (!game) return { success: false, error: 'Not in a game' };
+    if (game.phase !== 'funding') return { success: false, error: 'Not in funding phase' };
+
+    const slot = this.getSlot(game, socketId);
+    if (!slot) return { success: false, error: 'Not a player' };
+
+    const player = game[slot];
+    if (player.funded) return { success: false, error: 'Already funded' };
+
+    player.funded = true;
+    player.fundTxid = txid;
+
+    const bothFunded = game.player1.funded && game.player2.funded;
+    if (bothFunded) {
+      game.phase = 'placement';
+      this.clearFundingTimer(game.id);
+    }
+
+    return { success: true, bothFunded, game };
+  }
+
+  private startFundingTimer(game: GameState): void {
+    this.clearFundingTimer(game.id);
+    const timer = setTimeout(() => {
+      const g = this.games.get(game.id);
+      if (!g || g.phase !== 'funding') return;
+      this.onFundingTimeout?.(g.id);
+    }, game.fundingTimeoutMs);
+    this.fundingTimers.set(game.id, timer);
+  }
+
+  private clearFundingTimer(gameId: string): void {
+    const t = this.fundingTimers.get(gameId);
+    if (t) { clearTimeout(t); this.fundingTimers.delete(gameId); }
   }
 
   // ==========================================================================
@@ -192,11 +235,11 @@ export class GameManager {
 
   submitSheepPositions(
     socketId: string,
-    positions: { row: number; col: number }[]
+    positions: { row: number; col: number }[],
   ): { success: boolean; error?: string; bothReady?: boolean } {
     const game = this.getGameBySocket(socketId);
     if (!game) return { success: false, error: 'Not in a game' };
-    if (game.phase !== 'setup') return { success: false, error: 'Not in setup' };
+    if (game.phase !== 'placement') return { success: false, error: 'Not in placement phase' };
 
     const slot = this.getSlot(game, socketId);
     if (!slot) return { success: false, error: 'Not a player' };
@@ -223,19 +266,17 @@ export class GameManager {
   }
 
   // ==========================================================================
-  // FIRE SHOT — resolves hit/miss, tells client who must pay whom
+  // FIRE SHOT — immediate resolution. No pending txs, no payment_required.
   // ==========================================================================
 
-  async fireShot(
+  fireShot(
     socketId: string,
     row: number,
     col: number,
-    escrowAddress: string,
-  ): Promise<{ success: boolean; error?: string; resolution?: ShotResolution }> {
+  ): { success: boolean; error?: string; resolution?: ShotResolution; gameOver?: boolean; winner?: PlayerSlot } {
     const game = this.getGameBySocket(socketId);
     if (!game) return { success: false, error: 'Not in a game' };
     if (game.phase !== 'playing') return { success: false, error: 'Game not active' };
-    if (game.pendingShot) return { success: false, error: 'Waiting for TX verification' };
 
     const slot = this.getSlot(game, socketId);
     if (!slot) return { success: false, error: 'Not a player' };
@@ -252,163 +293,56 @@ export class GameManager {
     }
 
     const isHit = defender.sheepPositions.has(key);
+    const satsCharged = isHit ? game.hitSats : 0;
 
-    // Set pending shot, wait for TX verification
-    const resolution: ShotResolution = isHit
-      ? {
-          position: { row, col }, result: 'hit',
-          payer: defSlot, payerAddress: defender.address,
-          payeeAddress: shooter.address, amountSats: game.hitSats,
-          defenderSheepRemaining: defender.sheepRemaining - 1,
-          pot: game.pot,
-        }
-      : {
-          position: { row, col }, result: 'miss',
-          payer: slot, payerAddress: shooter.address,
-          payeeAddress: escrowAddress, amountSats: game.missSats,
-          defenderSheepRemaining: defender.sheepRemaining,
-          pot: game.pot + game.missSats,
-        };
-
-    game.pendingShot = {
-      shooter: slot, row, col, isHit,
-      requiredTxType: isHit ? 'hit' : 'miss',
-      requiredAmount: resolution.amountSats,
-      requiredTo: resolution.payeeAddress,
-      requiredFrom: resolution.payer,
-    };
-
-    // Pause turn timer while waiting for TX
-    this.clearTurnTimer(game.id);
-
-    return { success: true, resolution };
-  }
-
-  // ==========================================================================
-  // VERIFY TX — client sends signed raw TX hex, server verifies & broadcasts
-  // ==========================================================================
-  // verifyFn is now: (rawHex, toAddr, minAmt, gameId, payerAddr) => result
-  // This replaces the old TXID-based trust model.
-
-  async verifyShot(
-    socketId: string,
-    rawTxHex: string,
-    verifyFn: (
-      rawTxHex: string,
-      toAddr: string,
-      minAmt: number,
-      gameId: string,
-      payerAddr: string,
-    ) => Promise<{ verified: boolean; txid: string; amount: number; error?: string }>,
-  ): Promise<{
-    success: boolean;
-    txid?: string;
-    error?: string;
-    applied?: boolean;
-    gameOver?: boolean;
-    winner?: PlayerSlot | null;
-  }> {
-    const game = this.getGameBySocket(socketId);
-    if (!game || !game.pendingShot) return { success: false, error: 'No pending shot' };
-
-    const ps = game.pendingShot;
-    const payerSlot = ps.requiredFrom;
-
-    // Verify the payer is the one submitting
-    const slot = this.getSlot(game, socketId);
-    if (slot !== payerSlot) return { success: false, error: 'Wrong player verifying' };
-
-    // ---- REAL VERIFICATION: parse TX, validate outputs, broadcast ----
-    const result = await verifyFn(
-      rawTxHex,
-      ps.requiredTo,
-      ps.requiredAmount,
-      game.id,
-      game[payerSlot].address,
-    );
-
-    if (!result.verified) {
-      console.warn(`❌ TX verification failed for game ${game.id.slice(0, 8)}: ${result.error}`);
-      return { success: false, error: result.error || 'TX verification failed' };
-    }
-
-    console.log(`✅ TX verified & broadcast: ${result.txid.slice(0, 16)}... | ${result.amount} sats → ${ps.requiredTo.slice(0, 12)}...`);
-
-    // Apply the shot
-    const shooter = game[ps.shooter];
-    const defSlot = this.opponentSlot(ps.shooter);
-    const defender = game[defSlot];
-    const key = cellKey(ps.row, ps.col);
-
-    if (ps.isHit) {
+    // Apply immediately
+    if (isHit) {
       defender.shotsReceived.set(key, 'hit');
       defender.sheepRemaining--;
+      defender.hitsReceived++;
       shooter.hits++;
     } else {
       defender.shotsReceived.set(key, 'miss');
       shooter.misses++;
-      game.pot += ps.requiredAmount;
     }
     shooter.shotsFired++;
-    game.pendingShot = null;
 
-    // Unpause if was paused
-    if (game.phase === 'paused') {
-      game.phase = 'playing';
-      game.pausedFor = null;
-      game.pausedAt = null;
-      game.pauseReason = null;
-      this.clearPauseTimer(game.id);
-    }
+    // Append to hit log
+    const entry: HitLogEntry = {
+      shooter: slot, row, col,
+      result: isHit ? 'hit' : 'miss',
+      satsCharged, ts: Date.now(),
+    };
+    game.hitLog.push(entry);
 
     // Check game over
     let gameOver = false;
-    let winner: PlayerSlot | null = null;
-
+    let winner: PlayerSlot | undefined;
     if (defender.sheepRemaining <= 0) {
       gameOver = true;
-      winner = ps.shooter;
-      this.endGame(game, winner, 'all_sheep_sunk');
+      winner = slot;
+      this.endGame(game, slot, 'all_sheep_sunk');
     } else {
-      // Switch turns
       game.currentTurn = defSlot;
       game.turnStartedAt = Date.now();
       this.startTurnTimer(game);
     }
 
-    return { success: true, txid: result.txid, applied: true, gameOver, winner };
+    const resolution: ShotResolution = {
+      position: { row, col },
+      result: isHit ? 'hit' : 'miss',
+      shooter: slot,
+      satsCharged,
+      defenderSheepRemaining: defender.sheepRemaining,
+      defenderHitsReceived: defender.hitsReceived,
+      hitLogLen: game.hitLog.length,
+    };
+
+    return { success: true, resolution, gameOver, winner };
   }
 
   // ==========================================================================
-  // PAUSE / RESUME (player needs to add funds)
-  // ==========================================================================
-
-  private pauseGame(game: GameState, forSlot: PlayerSlot, amountNeeded: number, reason: string): void {
-    game.phase = 'paused';
-    game.pausedFor = forSlot;
-    game.pausedAt = Date.now();
-    game.pauseReason = reason;
-    this.clearTurnTimer(game.id);
-
-    // Start pause timer — forfeit if funds not added in time
-    const timer = setTimeout(() => {
-      if (game.phase !== 'paused') return;
-      const winnerSlot = this.opponentSlot(forSlot);
-      this.endGame(game, winnerSlot, 'insufficient_funds');
-      this.onPauseTimeout?.(game.id, winnerSlot, forSlot);
-    }, game.pauseTimeoutMs);
-
-    this.pauseTimers.set(game.id, timer);
-    this.onFundsNeeded?.(game.id, forSlot, amountNeeded);
-  }
-
-  private clearPauseTimer(gameId: string): void {
-    const t = this.pauseTimers.get(gameId);
-    if (t) { clearTimeout(t); this.pauseTimers.delete(gameId); }
-  }
-
-  // ==========================================================================
-  // GAME END
+  // END GAME & RESULT BUILDER
   // ==========================================================================
 
   endGame(game: GameState, winner: PlayerSlot, reason: GameEndReason): GameOverResult {
@@ -416,23 +350,26 @@ export class GameManager {
     game.endedAt = Date.now();
     game.endReason = reason;
     game.winner = winner;
-    game.pendingShot = null;
     this.clearTurnTimer(game.id);
-    this.clearPauseTimer(game.id);
-    // Clear any disconnect grace timers
+    this.clearFundingTimer(game.id);
     this.clearDisconnectTimer(game.id, 'player1');
     this.clearDisconnectTimer(game.id, 'player2');
 
     const loser = this.opponentSlot(winner);
-    const cutPct = Math.min(100, Math.max(0, parseInt(process.env.PLATFORM_CUT_PERCENT || '50') || 50));
-    const winnerPayout = Math.floor(game.pot * (1 - cutPct / 100));
-    const platformCut = game.pot - winnerPayout;
+    const forfeited =
+      reason === 'forfeit' ||
+      reason === 'disconnect' ||
+      reason === 'funding_timeout';
 
     return {
-      winner, loser, reason,
-      pot: game.pot, winnerPayout, platformCut,
+      winner, loser, reason, forfeited,
+      bondSats: game.bondSats,
+      hitSats: game.hitSats,
+      p1HitsReceived: game.player1.hitsReceived,
+      p2HitsReceived: game.player2.hitsReceived,
       winnerAddress: game[winner].address,
       loserAddress: game[loser].address,
+      hitLog: game.hitLog.slice(),
     };
   }
 
@@ -447,7 +384,7 @@ export class GameManager {
   }
 
   // ==========================================================================
-  // DISCONNECT — Always gives grace period (even during setup)
+  // DISCONNECT / RECONNECT
   // ==========================================================================
 
   handleDisconnect(socketId: string): {
@@ -463,18 +400,15 @@ export class GameManager {
     game[slot].disconnectedAt = Date.now();
     const winner = this.opponentSlot(slot);
 
-    // Pause turn timer while disconnected
     this.clearTurnTimer(game.id);
 
-    // Start disconnect grace timer — applies to ALL phases (setup, playing, paused)
     const timerKey = `${game.id}:${slot}`;
-    this.clearDisconnectTimer(game.id, slot); // clear any existing
-
+    this.clearDisconnectTimer(game.id, slot);
     const timer = setTimeout(() => {
       const g = this.games.get(game.id);
       if (!g || g.phase === 'gameover') return;
       if (!g[slot].connected) {
-        const result = this.endGame(g, winner, 'disconnect');
+        this.endGame(g, winner, 'disconnect');
         this.onDisconnectTimeout?.(game.id, winner, slot);
       }
     }, this.RECONNECT_GRACE_MS);
@@ -482,10 +416,6 @@ export class GameManager {
     this.disconnectTimers.set(timerKey, timer);
     return { gameId: game.id, slot, graceStarted: true, immediateResult: null };
   }
-
-  // ==========================================================================
-  // RECONNECT
-  // ==========================================================================
 
   handleReconnect(socketId: string, gameId: string, address: string): {
     success: boolean; game?: GameState; slot?: PlayerSlot; error?: string;
@@ -499,7 +429,6 @@ export class GameManager {
     else if (game.player2.address === address) slot = 'player2';
     if (!slot) return { success: false, error: 'Not in this game' };
 
-    // Cancel the disconnect grace timer
     this.clearDisconnectTimer(gameId, slot);
 
     game[slot].connected = true;
@@ -507,8 +436,7 @@ export class GameManager {
     game[slot].socketId = socketId;
     this.playerToGame.set(socketId, gameId);
 
-    // Restart turn timer if game is in playing phase and it's someone's turn
-    if (game.phase === 'playing' && !game.pendingShot) {
+    if (game.phase === 'playing') {
       game.turnStartedAt = Date.now();
       this.startTurnTimer(game);
     }
@@ -516,17 +444,10 @@ export class GameManager {
     return { success: true, game, slot };
   }
 
-  // ==========================================================================
-  // DISCONNECT TIMER HELPERS
-  // ==========================================================================
-
   private clearDisconnectTimer(gameId: string, slot: PlayerSlot): void {
     const key = `${gameId}:${slot}`;
     const t = this.disconnectTimers.get(key);
-    if (t) {
-      clearTimeout(t);
-      this.disconnectTimers.delete(key);
-    }
+    if (t) { clearTimeout(t); this.disconnectTimers.delete(key); }
   }
 
   // ==========================================================================
@@ -550,12 +471,24 @@ export class GameManager {
     if (t) { clearTimeout(t); this.turnTimers.delete(gameId); }
   }
 
+  /**
+   * Milliseconds remaining in the current turn. Returns 0 if not playing.
+   */
+  turnRemainingMs(game: GameState): number {
+    if (game.phase !== 'playing') return 0;
+    const elapsed = Date.now() - game.turnStartedAt;
+    return Math.max(0, game.turnTimeoutMs - elapsed);
+  }
+
   // ==========================================================================
   // HELPERS
   // ==========================================================================
 
   getGame(id: string) { return this.games.get(id); }
-  getGameBySocket(sid: string) { const id = this.playerToGame.get(sid); return id ? this.games.get(id) : undefined; }
+  getGameBySocket(sid: string) {
+    const id = this.playerToGame.get(sid);
+    return id ? this.games.get(id) : undefined;
+  }
   getSlot(g: GameState, sid: string): PlayerSlot | null {
     if (g.player1.socketId === sid) return 'player1';
     if (g.player2.socketId === sid) return 'player2';
@@ -567,7 +500,8 @@ export class GameManager {
     if (!g) return;
     if (this.playerToGame.get(g.player1.socketId) === id) this.playerToGame.delete(g.player1.socketId);
     if (this.playerToGame.get(g.player2.socketId) === id) this.playerToGame.delete(g.player2.socketId);
-    this.clearTurnTimer(id); this.clearPauseTimer(id);
+    this.clearTurnTimer(id);
+    this.clearFundingTimer(id);
     this.clearDisconnectTimer(id, 'player1');
     this.clearDisconnectTimer(id, 'player2');
     this.games.delete(id);

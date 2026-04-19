@@ -1,18 +1,17 @@
 // ============================================================================
-// SOCKET HANDLER
+// SOCKET HANDLER — Bond + Hit Ledger protocol
 // ============================================================================
 
 import { Server, Socket } from 'socket.io';
-import { gameManager, PlayerSlot, GameOverResult } from '../game/GameManager';
+import { gameManager, PlayerSlot, GameOverResult, GameState } from '../game/GameManager';
 import { matchmakingQueue } from '../game/Matchmaking';
-import { getTierByValue, getMinBalanceSats } from '../game/constants';
-import { escrowManager, priceService, fetchBalance, verifyAndBroadcastTx } from '../wallet/bsvService';
+import { getTierByValue, MAX_SHEEP } from '../game/constants';
+import { escrowManager, priceService, verifyAndBroadcastTx } from '../wallet/bsvService';
 import * as db from '../db/database';
 import { socketRateLimiter } from './socketRateLimiter';
 import { sessionManager } from './sessionManager';
 import { lobbyManager } from '../game/LobbyManager';
 
-// Rate-limited event wrapper — returns false (and emits error) if blocked
 function rateCheck(socket: Socket, event: string): boolean {
   if (!socketRateLimiter.check(socket.id, event)) {
     socket.emit('error', { message: 'Too many requests. Slow down.' });
@@ -22,23 +21,24 @@ function rateCheck(socket: Socket, event: string): boolean {
 }
 
 // Track pending session revocations so we can cancel them on reconnect
-const pendingRevocations = new Map<string, NodeJS.Timeout>(); // gameId:slot → timer
-const REVOCATION_DELAY_MS = 125_000; // slightly longer than reconnect grace (120s)
+const pendingRevocations = new Map<string, NodeJS.Timeout>();
+const REVOCATION_DELAY_MS = 125_000;
+
+// Per-game countdown ticker — fires every 1s when <= 10s remain on a turn
+const countdownTickers = new Map<string, NodeJS.Timeout>();
 
 export function setupSocketHandlers(io: Server): void {
 
   // ==========================================================================
-  // LOBBY BROADCAST — sends updated player list to all connected sockets
-  // Throttled to max once per second to avoid flooding
+  // LOBBY BROADCAST
   // ==========================================================================
   let lobbyBroadcastTimer: NodeJS.Timeout | null = null;
   function broadcastLobby(): void {
-    if (lobbyBroadcastTimer) return; // already scheduled
+    if (lobbyBroadcastTimer) return;
     lobbyBroadcastTimer = setTimeout(() => {
       lobbyBroadcastTimer = null;
       const players = lobbyManager.getOnlinePlayers();
       const count = lobbyManager.getOnlineCount();
-      console.log(`📡 Broadcasting lobby_update: ${count} players, sockets: ${io.engine.clientsCount}`);
       io.emit('lobby_update', { players, onlineCount: count });
     }, 500);
   }
@@ -46,55 +46,53 @@ export function setupSocketHandlers(io: Server): void {
   // Challenge expiry callback
   lobbyManager.onChallengeExpired = (challenge) => {
     io.to(challenge.fromSocketId).emit('challenge_expired', {
-      challengeId: challenge.id,
-      toUsername: challenge.toUsername,
+      challengeId: challenge.id, toUsername: challenge.toUsername,
       message: `Challenge to ${challenge.toUsername} expired`,
     });
     io.to(challenge.toSocketId).emit('challenge_expired', {
-      challengeId: challenge.id,
-      fromUsername: challenge.fromUsername,
+      challengeId: challenge.id, fromUsername: challenge.fromUsername,
       message: `Challenge from ${challenge.fromUsername} expired`,
     });
   };
 
   // ==========================================================================
-  // TIMEOUT CALLBACKS
+  // GAME MANAGER CALLBACKS
   // ==========================================================================
 
-  gameManager.onTurnTimeout = async (gameId, winnerSlot, loserSlot) => {
+  gameManager.onTurnTimeout = async (gameId, winnerSlot, _loserSlot) => {
     const game = gameManager.getGame(gameId);
     if (!game) return;
+    stopCountdown(gameId);
     await handleGameEnd(game, gameManager.endGame(game, winnerSlot, 'timeout'));
   };
 
-  gameManager.onPauseTimeout = async (gameId, winnerSlot, loserSlot) => {
+  gameManager.onFundingTimeout = async (gameId) => {
     const game = gameManager.getGame(gameId);
     if (!game) return;
-    const result = gameManager.endGame(game, winnerSlot, 'insufficient_funds');
+    // If nobody funded or only one funded → the funder (or no one) wins
+    const p1Funded = game.player1.funded;
+    const p2Funded = game.player2.funded;
+    const winnerSlot: PlayerSlot =
+      p1Funded && !p2Funded ? 'player1' :
+      p2Funded && !p1Funded ? 'player2' :
+      'player1'; // tie-break — nobody gets anything anyway in this case
+    const result = gameManager.endGame(game, winnerSlot, 'funding_timeout');
+    io.to(game.player1.socketId).emit('funding_cancelled', {
+      reason: 'Funding deadline expired',
+      p1Funded, p2Funded,
+    });
+    io.to(game.player2.socketId).emit('funding_cancelled', {
+      reason: 'Funding deadline expired',
+      p1Funded, p2Funded,
+    });
     await handleGameEnd(game, result);
-  };
-
-  gameManager.onFundsNeeded = (gameId, slot, amountNeeded) => {
-    const game = gameManager.getGame(gameId);
-    if (!game) return;
-    io.to(game[slot].socketId).emit('funds_needed', {
-      amountNeeded,
-      address: game[slot].address,
-      timeoutMs: game.pauseTimeoutMs,
-      message: `Add ${amountNeeded} sats to continue. You have 60 seconds.`,
-    });
-    const oppSlot = gameManager.opponentSlot(slot);
-    io.to(game[oppSlot].socketId).emit('game_paused', {
-      reason: `${game[slot].username} needs to add funds (60s)`,
-      timeoutMs: game.pauseTimeoutMs,
-    });
   };
 
   gameManager.onDisconnectTimeout = async (gameId, winnerSlot, loserSlot) => {
     const game = gameManager.getGame(gameId);
     if (!game || game.phase === 'gameover') return;
+    stopCountdown(gameId);
     const result = gameManager.endGame(game, winnerSlot, 'disconnect');
-    // Notify the remaining player they won
     io.to(game[winnerSlot].socketId).emit('opponent_disconnected', {
       gameOver: true,
       message: `${game[loserSlot].username} didn't reconnect in time. You win!`,
@@ -103,16 +101,44 @@ export function setupSocketHandlers(io: Server): void {
   };
 
   // ==========================================================================
+  // COUNTDOWN TICKER HELPERS
+  // ==========================================================================
+
+  function startCountdown(game: GameState): void {
+    stopCountdown(game.id);
+    const tick = () => {
+      const g = gameManager.getGame(game.id);
+      if (!g || g.phase !== 'playing') { stopCountdown(game.id); return; }
+      const remainingMs = gameManager.turnRemainingMs(g);
+      const secondsLeft = Math.ceil(remainingMs / 1000);
+      if (secondsLeft <= 10 && secondsLeft > 0) {
+        io.to(g[g.currentTurn].socketId).emit('turn_countdown', {
+          secondsLeft,
+          currentTurn: g.currentTurn,
+        });
+      }
+      if (secondsLeft <= 0) stopCountdown(game.id);
+    };
+    const timer = setInterval(tick, 1000);
+    countdownTickers.set(game.id, timer);
+  }
+
+  function stopCountdown(gameId: string): void {
+    const t = countdownTickers.get(gameId);
+    if (t) { clearInterval(t); countdownTickers.delete(gameId); }
+  }
+
+  // ==========================================================================
   // CONNECTION
   // ==========================================================================
 
   io.on('connection', (socket: Socket) => {
-      console.log(`🔌 ${socket.id} connected`);
-      
-      // TEMP DEBUG: confirm events are being received
-      socket.onAny((event, ...args) => {
-        console.log(`📨 [${socket.id}] ${event}`, JSON.stringify(args).slice(0, 200));
-      });
+    console.log(`🔌 ${socket.id} connected`);
+
+    socket.onAny((event, ...args) => {
+      console.log(`📨 [${socket.id}] ${event}`, JSON.stringify(args).slice(0, 200));
+    });
+
     // ========================================================================
     // FIND MATCH
     // ========================================================================
@@ -122,7 +148,6 @@ export function setupSocketHandlers(io: Server): void {
       if (!rateCheck(socket, 'find_match')) return;
       const { address, username, stakeTier } = data;
 
-      // Validate
       const tier = getTierByValue(stakeTier);
       if (!tier) { socket.emit('error', { message: 'Invalid tier' }); return; }
       if (!username || username.length > 20) { socket.emit('error', { message: 'Bad username' }); return; }
@@ -132,12 +157,10 @@ export function setupSocketHandlers(io: Server): void {
 
       const clean = username.replace(/[<>&"']/g, '').trim();
 
-      // Issue a session token for authenticating REST proxy requests
       const sessionToken = sessionManager.create(socket.id, address);
       socket.emit('session_token', { token: sessionToken });
 
-      const bsvPrice = await priceService.getPrice();
-
+      await priceService.getPrice();
       await db.ensurePlayer(address, clean);
 
       const result = matchmakingQueue.enqueue({
@@ -153,28 +176,14 @@ export function setupSocketHandlers(io: Server): void {
 
         await db.recordGameStart(game.id, stakeTier, result.opponent.address, address);
 
-        // Update lobby status for both players
         lobbyManager.setStatus(result.opponent.socketId, 'in_game');
         lobbyManager.setStatus(socket.id, 'in_game');
         broadcastLobby();
 
-        const payload = (oppName: string, oppAddr: string, role: PlayerSlot) => ({
-          gameId: game.id,
-          opponent: { username: oppName, address: oppAddr },
-          role,
-          tier: { name: tier.name, missCents: tier.missCents, hitCents: tier.hitCents },
-          missSats: game.missSats,
-          hitSats: game.hitSats,
-          escrowAddress: escrowManager.getGameAddress(game.id),
-          bsvPrice: game.bsvPriceAtStart,
-        });
+        emitMatchFound(io, game, result.opponent.socketId, 'player1');
+        emitMatchFound(io, game, socket.id, 'player2');
 
-        io.to(result.opponent.socketId).emit('match_found',
-          payload(clean, address, 'player1'));
-        io.to(socket.id).emit('match_found',
-          payload(result.opponent.username, result.opponent.address, 'player2'));
-
-        console.log(`🎮 ${result.opponent.username} vs ${clean} @ ${tier.name}`);
+        console.log(`🎮 ${result.opponent.username} vs ${clean} @ ${tier.name} (bond ${game.bondSats} sats each)`);
       } else {
         lobbyManager.setStatus(socket.id, 'matchmaking');
         broadcastLobby();
@@ -191,37 +200,29 @@ export function setupSocketHandlers(io: Server): void {
     });
 
     // ========================================================================
-    // LOBBY — Online player list + direct challenges
+    // LOBBY + CHALLENGES
     // ========================================================================
 
     socket.on('join_lobby', async (data: { address: string; username: string }) => {
       if (!rateCheck(socket, 'join_lobby')) return;
       const { address, username } = data;
-
-      console.log(`📋 join_lobby: ${username} (${address?.slice(0, 8)}...)`);
-
-      if (!username || username.length > 20) {
-        console.log(`📋 join_lobby rejected: invalid username "${username}"`);
-        return;
-      }
-      if (!address || !/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(address)) {
-        console.log(`📋 join_lobby rejected: invalid address "${address}"`);
-        return;
-      }
+      if (!username || username.length > 20) return;
+      if (!address || !/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(address)) return;
 
       const clean = username.replace(/[<>&"']/g, '').trim();
+      const sessionToken = sessionManager.create(socket.id, address);
+      socket.emit('session_token', { token: sessionToken });
 
-      // Fetch player stats from DB for display
       let stats = { gamesWon: 0, gamesPlayed: 0 };
       try {
         const playerStats = await db.getPlayerStats(address);
-        if (playerStats) {
-          stats = { gamesWon: playerStats.games_won || 0, gamesPlayed: playerStats.games_played || 0 };
-        }
+        if (playerStats) stats = {
+          gamesWon: playerStats.games_won || 0,
+          gamesPlayed: playerStats.games_played || 0,
+        };
       } catch { /* ignore */ }
 
       lobbyManager.join(socket.id, address, clean, stats);
-      console.log(`📋 Lobby now has ${lobbyManager.getOnlineCount()} players:`, lobbyManager.getOnlinePlayers().map(p => p.username));
       broadcastLobby();
     });
 
@@ -229,7 +230,6 @@ export function setupSocketHandlers(io: Server): void {
       if (!rateCheck(socket, 'get_lobby')) return;
       const players = lobbyManager.getOnlinePlayers();
       const count = lobbyManager.getOnlineCount();
-      console.log(`📋 get_lobby requested by ${socket.id}: ${count} players`);
       socket.emit('lobby_update', { players, onlineCount: count });
     });
 
@@ -247,24 +247,19 @@ export function setupSocketHandlers(io: Server): void {
       }
 
       const challenge = result.challenge!;
-
-      // Notify challenger
       socket.emit('challenge_sent', {
         challengeId: challenge.id,
         toUsername: challenge.toUsername,
         toAddress: challenge.toAddress,
-        stakeTier,
-        tierName: tier.name,
+        stakeTier, tierName: tier.name,
         expiresAt: challenge.expiresAt,
       });
 
-      // Notify challenged player
       io.to(challenge.toSocketId).emit('challenge_received', {
         challengeId: challenge.id,
         fromUsername: challenge.fromUsername,
         fromAddress: challenge.fromAddress,
-        stakeTier,
-        tierName: tier.name,
+        stakeTier, tierName: tier.name,
         expiresAt: challenge.expiresAt,
       });
     });
@@ -282,7 +277,6 @@ export function setupSocketHandlers(io: Server): void {
       const tier = getTierByValue(challenge.stakeTier);
       if (!tier) { socket.emit('error', { message: 'Invalid tier' }); return; }
 
-      // Issue session tokens for both players
       const fromPlayer = lobbyManager.getPlayer(challenge.fromSocketId);
       const toPlayer = lobbyManager.getPlayer(challenge.toSocketId);
       if (!fromPlayer || !toPlayer) {
@@ -298,53 +292,32 @@ export function setupSocketHandlers(io: Server): void {
       await db.ensurePlayer(challenge.fromAddress, challenge.fromUsername);
       await db.ensurePlayer(challenge.toAddress, challenge.toUsername);
 
-      // Create the game
       const game = await gameManager.createGame(
         challenge.fromSocketId, challenge.fromAddress, challenge.fromUsername,
         challenge.toSocketId, challenge.toAddress, challenge.toUsername,
         challenge.stakeTier,
       );
-      if (!game) {
-        socket.emit('error', { message: 'Game creation failed' });
-        return;
-      }
+      if (!game) { socket.emit('error', { message: 'Game creation failed' }); return; }
 
       await db.recordGameStart(game.id, challenge.stakeTier, challenge.fromAddress, challenge.toAddress);
 
-      // Update lobby status
       lobbyManager.setStatus(challenge.fromSocketId, 'in_game');
       lobbyManager.setStatus(challenge.toSocketId, 'in_game');
       broadcastLobby();
 
-      const payload = (oppName: string, oppAddr: string, role: PlayerSlot) => ({
-        gameId: game.id,
-        opponent: { username: oppName, address: oppAddr },
-        role,
-        tier: { name: tier.name, missCents: tier.missCents, hitCents: tier.hitCents },
-        missSats: game.missSats,
-        hitSats: game.hitSats,
-        escrowAddress: escrowManager.getGameAddress(game.id),
-        bsvPrice: game.bsvPriceAtStart,
-      });
+      emitMatchFound(io, game, challenge.fromSocketId, 'player1');
+      emitMatchFound(io, game, challenge.toSocketId, 'player2');
 
-      io.to(challenge.fromSocketId).emit('match_found',
-        payload(challenge.toUsername, challenge.toAddress, 'player1'));
-      io.to(challenge.toSocketId).emit('match_found',
-        payload(challenge.fromUsername, challenge.fromAddress, 'player2'));
-
-      console.log(`🎮 Challenge: ${challenge.fromUsername} vs ${challenge.toUsername} @ ${tier.name}`);
+      console.log(`🎮 Challenge: ${challenge.fromUsername} vs ${challenge.toUsername} @ ${tier.name} (bond ${game.bondSats} sats each)`);
     });
 
     socket.on('decline_challenge', (data: { challengeId: string }) => {
       if (!rateCheck(socket, 'decline_challenge')) return;
-
       const result = lobbyManager.declineChallenge(data.challengeId, socket.id);
       if (!result.success) return;
-
       const challenge = result.challenge!;
       io.to(challenge.fromSocketId).emit('challenge_declined', {
-        challengeId: challenge.id,
-        byUsername: challenge.toUsername,
+        challengeId: challenge.id, byUsername: challenge.toUsername,
         message: `${challenge.toUsername} declined your challenge`,
       });
       socket.emit('challenge_declined_ack', { challengeId: challenge.id });
@@ -357,7 +330,69 @@ export function setupSocketHandlers(io: Server): void {
     });
 
     // ========================================================================
-    // PLAYER READY
+    // FUND BOND — client sends signed raw tx depositing bond to escrow
+    // ========================================================================
+    socket.on('fund_game', async (data: { rawTxHex: string }) => {
+      if (!rateCheck(socket, 'fund_game')) return;
+      const game = gameManager.getGameBySocket(socket.id);
+      if (!game) { socket.emit('error', { message: 'No active game' }); return; }
+      if (game.phase !== 'funding') {
+        socket.emit('error', { message: 'Not in funding phase' });
+        return;
+      }
+
+      const slot = gameManager.getSlot(game, socket.id);
+      if (!slot) { socket.emit('error', { message: 'Not a player' }); return; }
+      if (game[slot].funded) {
+        socket.emit('error', { message: 'Already funded' });
+        return;
+      }
+
+      const escrowAddr = escrowManager.getGameAddress(game.id);
+      const v = await verifyAndBroadcastTx(
+        data.rawTxHex, escrowAddr, game.bondSats,
+        game.id, game[slot].address,
+      );
+      if (!v.verified) {
+        socket.emit('funding_error', { error: v.error || 'Bond verification failed' });
+        return;
+      }
+
+      const markResult = gameManager.markFunded(socket.id, v.txid);
+      if (!markResult.success) {
+        socket.emit('funding_error', { error: markResult.error });
+        return;
+      }
+
+      // Notify both players of progress
+      const progressPayload = {
+        p1Funded: game.player1.funded,
+        p2Funded: game.player2.funded,
+        yourSlot: slot,
+      };
+      socket.emit('funding_progress', { ...progressPayload, txid: v.txid, self: true });
+      const oppSocketId = game[gameManager.opponentSlot(slot)].socketId;
+      io.to(oppSocketId).emit('funding_progress', {
+        ...progressPayload, self: false,
+        yourSlot: gameManager.opponentSlot(slot),
+        opponentFundedTxid: v.txid,
+      });
+
+      if (markResult.bothFunded) {
+        const startPayload = {
+          currentTurn: game.currentTurn,
+          hitSats: game.hitSats,
+          bondSats: game.bondSats,
+          escrowAddress: escrowAddr,
+        };
+        io.to(game.player1.socketId).emit('funding_complete', startPayload);
+        io.to(game.player2.socketId).emit('funding_complete', startPayload);
+        console.log(`💎 Both players funded game ${game.id.slice(0, 8)}... → placement`);
+      }
+    });
+
+    // ========================================================================
+    // PLACEMENT — submit sheep positions
     // ========================================================================
     socket.on('player_ready', (data: { positions: { row: number; col: number }[] }) => {
       if (!rateCheck(socket, 'player_ready')) return;
@@ -373,156 +408,81 @@ export function setupSocketHandlers(io: Server): void {
       if (result.bothReady) {
         const startData = {
           currentTurn: game.currentTurn,
-          missSats: game.missSats,
           hitSats: game.hitSats,
+          bondSats: game.bondSats,
         };
         io.to(game.player1.socketId).emit('game_start', startData);
         io.to(game.player2.socketId).emit('game_start', startData);
-        console.log(`⚔️ Game ${game.id} started`);
+        startCountdown(game);
+        console.log(`⚔️ Game ${game.id.slice(0, 8)} started`);
       }
     });
 
     // ========================================================================
-    // FIRE SHOT — server resolves, tells client to pay
+    // FIRE SHOT — resolves immediately, no per-shot tx
     // ========================================================================
     socket.on('fire_shot', async (data: { position: { row: number; col: number } }) => {
       if (!rateCheck(socket, 'fire_shot')) return;
       const game = gameManager.getGameBySocket(socket.id);
       if (!game) { socket.emit('error', { message: 'No active game' }); return; }
-      const escrowAddr = escrowManager.getGameAddress(game.id);
-      const result = await gameManager.fireShot(
-        socket.id, data.position.row, data.position.col, escrowAddr,
-      );
 
+      const slot = gameManager.getSlot(game, socket.id);
+      if (!slot) { socket.emit('error', { message: 'Not a player' }); return; }
+
+      const result = gameManager.fireShot(socket.id, data.position.row, data.position.col);
       if (!result.success) { socket.emit('error', { message: result.error }); return; }
 
       const res = result.resolution!;
-      const slot = gameManager.getSlot(game, socket.id)!;
       const oppSlot = gameManager.opponentSlot(slot);
 
-      // Notify shooter of result
+      // Record shot to DB (best-effort, async)
+      db.recordShot(
+        game.id, slot, game[slot].address,
+        res.position.row, res.position.col,
+        res.result, res.satsCharged,
+      );
+
+      const logEntry = game.hitLog[game.hitLog.length - 1];
+
+      // Notify shooter
       socket.emit('shot_result', {
         position: res.position,
         result: res.result,
-        amountSats: res.amountSats,
-        pot: res.pot,
+        satsCharged: res.satsCharged,
         opponentSheepRemaining: res.defenderSheepRemaining,
+        opponentHitsReceived: res.defenderHitsReceived,
+        logEntry,
       });
 
       // Notify defender
       io.to(game[oppSlot].socketId).emit('opponent_shot', {
         position: res.position,
         result: res.result,
-        pot: res.pot,
+        satsCharged: res.satsCharged,
         sheepRemaining: res.defenderSheepRemaining,
+        hitsReceived: res.defenderHitsReceived,
+        logEntry,
       });
-
-      // Tell the payer to send TX
-      io.to(game[res.payer].socketId).emit('payment_required', {
-        type: res.result,
-        amount: res.amountSats,
-        toAddress: res.payeeAddress,
-        fromAddress: res.payerAddress,
-        message: res.result === 'miss'
-          ? `Miss! Send ${res.amountSats} sats to escrow`
-          : `Your sheep was hit! Send ${res.amountSats} sats to ${game[slot].username}`,
-      });
-    });
-
-    // ========================================================================
-    // SUBMIT PAYMENT — client sends signed raw TX hex for verification + broadcast
-    // ========================================================================
-    const handlePaymentSubmit = async (data: { rawTxHex?: string; txid?: string }) => {
-      if (!rateCheck(socket, 'verify_payment')) return;
-      
-      const rawTxHex = data.rawTxHex || data.txid || '';
-      const result = await gameManager.verifyShot(socket.id, rawTxHex, verifyAndBroadcastTx);
-
-      if (!result.success) {
-        socket.emit('payment_verification', { success: false, error: result.error });
-        return;
-      }
-
-      const txid = result.txid || '';
-      socket.emit('payment_verification', { success: true, txid });
-
-      const game = gameManager.getGameBySocket(socket.id);
-      if (!game) return;
-
-      // Notify both players payment confirmed
-      io.to(game.player1.socketId).emit('payment_confirmed', { txid });
-      io.to(game.player2.socketId).emit('payment_confirmed', { txid });
 
       if (result.gameOver && result.winner) {
-        const loser = gameManager.opponentSlot(result.winner);
-        const cutPct = parseInt(process.env.PLATFORM_CUT_PERCENT || '50');
-        const winnerPayout = Math.floor(game.pot * (1 - cutPct / 100));
-        const platformCut = game.pot - winnerPayout;
-        
-        console.log(`🏁 Game over: pot=${game.pot}, winner=${winnerPayout}, platform=${platformCut}`);
-        
-        const endResult: GameOverResult = {
-          winner: result.winner,
-          loser,
-          reason: 'all_sheep_sunk',
-          pot: game.pot,
-          winnerPayout,
-          platformCut,
-          winnerAddress: game[result.winner].address,
-          loserAddress: game[loser].address,
-        };
+        stopCountdown(game.id);
+        const endResult = gameManager.endGame(game, result.winner, 'all_sheep_sunk');
         await handleGameEnd(game, endResult);
       } else {
         // Turn change
-        io.to(game.player1.socketId).emit('turn_change', {
-          currentTurn: game.currentTurn, pot: game.pot,
-        });
-        io.to(game.player2.socketId).emit('turn_change', {
-          currentTurn: game.currentTurn, pot: game.pot,
-        });
+        const turnPayload = {
+          currentTurn: game.currentTurn,
+          p1HitsReceived: game.player1.hitsReceived,
+          p2HitsReceived: game.player2.hitsReceived,
+        };
+        io.to(game.player1.socketId).emit('turn_change', turnPayload);
+        io.to(game.player2.socketId).emit('turn_change', turnPayload);
+        startCountdown(game);
       }
-    };
-
-    socket.on('verify_payment', handlePaymentSubmit);
-    socket.on('submit_payment', handlePaymentSubmit);
-
-    // ========================================================================
-    // FUNDS ADDED (player refunded their wallet during pause)
-    // ========================================================================
-    socket.on('funds_added', async () => {
-      if (!rateCheck(socket, 'funds_added')) return;
-      const game = gameManager.getGameBySocket(socket.id);
-      if (!game || game.phase !== 'paused') return;
-
-      const slot = gameManager.getSlot(game, socket.id);
-      if (!slot || game.pausedFor !== slot) return;
-
-      const ps = game.pendingShot;
-      if (!ps) return;
-
-      const balance = await fetchBalance(game[slot].address);
-      if (balance < ps.requiredAmount) {
-        socket.emit('error', { message: `Still insufficient. Need ${ps.requiredAmount} sats, have ${balance}.` });
-        return;
-      }
-
-      // Resume
-      io.to(game[slot].socketId).emit('payment_required', {
-        type: ps.requiredTxType,
-        amount: ps.requiredAmount,
-        toAddress: ps.requiredTo,
-        fromAddress: game[ps.requiredFrom].address,
-        message: 'Funds confirmed! Send payment now.',
-      });
-
-      const oppSlot = gameManager.opponentSlot(slot);
-      io.to(game[oppSlot].socketId).emit('game_resumed', {
-        message: `${game[slot].username} added funds. Game continuing...`,
-      });
     });
 
     // ========================================================================
-    // FORFEIT
+    // FORFEIT / LEAVE
     // ========================================================================
     socket.on('forfeit', async () => {
       if (!rateCheck(socket, 'forfeit')) return;
@@ -530,6 +490,7 @@ export function setupSocketHandlers(io: Server): void {
       if (!result) return;
       const game = gameManager.getGame(result.gameId);
       if (!game) return;
+      stopCountdown(game.id);
       await handleGameEnd(game, result.result);
     });
 
@@ -549,16 +510,13 @@ export function setupSocketHandlers(io: Server): void {
       const slot = result.slot!;
       const opp = gameManager.opponentSlot(slot);
 
-      // Cancel any pending session revocation for this player
       const revocationKey = `${game.id}:${slot}`;
       const pendingTimer = pendingRevocations.get(revocationKey);
       if (pendingTimer) {
         clearTimeout(pendingTimer);
         pendingRevocations.delete(revocationKey);
-        console.log(`🔄 Cancelled session revocation for ${slot} in game ${game.id.slice(0, 8)}`);
       }
 
-      // Issue a fresh session token for the new socket
       const sessionToken = sessionManager.create(socket.id, data.address);
       socket.emit('session_token', { token: sessionToken });
 
@@ -568,19 +526,23 @@ export function setupSocketHandlers(io: Server): void {
           gameId: game.id, phase: game.phase,
           currentTurn: game.currentTurn, role: slot,
           opponent: { username: game[opp].username, address: game[opp].address },
-          pot: game.pot, missSats: game.missSats, hitSats: game.hitSats,
+          hitSats: game.hitSats,
+          bondSats: game.bondSats,
+          p1Funded: game.player1.funded,
+          p2Funded: game.player2.funded,
           sheepRemaining: game[slot].sheepRemaining,
           opponentSheepRemaining: game[opp].sheepRemaining,
+          myHitsReceived: game[slot].hitsReceived,
+          opponentHitsReceived: game[opp].hitsReceived,
           shotsReceived: Object.fromEntries(game[slot].shotsReceived),
-          // Include shots fired at opponent (for restoring the attack board)
           shotsFiredResults: Object.fromEntries(game[opp].shotsReceived),
-          pendingPayment: game.pendingShot && game.pendingShot.requiredFrom === slot
-            ? { amount: game.pendingShot.requiredAmount, toAddress: game.pendingShot.requiredTo }
-            : null,
+          hitLog: game.hitLog,
+          escrowAddress: escrowManager.getGameAddress(game.id),
         },
       });
       io.to(game[opp].socketId).emit('opponent_reconnected');
       console.log(`🔄 ${game[slot].username} reconnected to game ${game.id.slice(0, 8)}`);
+      if (game.phase === 'playing') startCountdown(game);
     });
 
     // ========================================================================
@@ -593,16 +555,12 @@ export function setupSocketHandlers(io: Server): void {
       lobbyManager.leave(socket.id);
       broadcastLobby();
 
-      // DON'T revoke session immediately — delay it to allow reconnection
-      // The session will be revoked after the reconnect grace period expires,
-      // or cancelled if the player reconnects in time
       const gameResult = gameManager.handleDisconnect(socket.id);
-      
+
       if (gameResult) {
         const game = gameManager.getGame(gameResult.gameId);
-        
         if (gameResult.graceStarted && game) {
-          // Delay session revocation — give player time to reconnect (2 min)
+          stopCountdown(game.id);
           const revocationKey = `${gameResult.gameId}:${gameResult.slot}`;
           const timer = setTimeout(() => {
             sessionManager.revokeBySocket(socket.id);
@@ -614,14 +572,12 @@ export function setupSocketHandlers(io: Server): void {
           io.to(game[opp].socketId).emit('opponent_disconnected', {
             gameOver: false,
             message: `${game[gameResult.slot].username} disconnected. 2 min to reconnect...`,
-            graceMs: 120000,
+            graceMs: 120_000,
           });
         } else {
-          // No game impact — revoke immediately
           sessionManager.revokeBySocket(socket.id);
         }
       } else {
-        // Not in a game — revoke immediately
         sessionManager.revokeBySocket(socket.id);
       }
     });
@@ -645,70 +601,116 @@ export function setupSocketHandlers(io: Server): void {
   });
 
   // ==========================================================================
-  // GAME END HANDLER — settle escrow, record to DB
+  // GAME END HANDLER
   // ==========================================================================
 
-  async function handleGameEnd(game: any, result: GameOverResult) {
+  async function handleGameEnd(game: GameState, result: GameOverResult) {
     const winner = game[result.winner];
     const loser = game[result.loser];
 
-    // Notify both players that settlement is in progress
     io.to(winner.socketId).emit('settling', { message: '💰 Settling accounts...' });
     io.to(loser.socketId).emit('settling', { message: '💰 Settling accounts...' });
 
-    // Settle escrow → winner + final wallet
+    const platformCutPct = Math.min(100, Math.max(0, parseInt(process.env.PLATFORM_CUT_PERCENT || '5') || 5));
+
+    // Settle escrow using new bond-aware math
     let settleTxid = '';
-    if (result.pot > 0 && (result.winnerPayout > 546 || result.platformCut > 546)) {
-      const tx = await escrowManager.settle(
-        game.id, result.winnerAddress, result.winnerPayout, result.platformCut,
-      );
+    let breakdown: { p1Payout: number; p2Payout: number; platformCut: number; fee: number; available: number } | undefined;
+
+    // Only settle if at least one player actually funded their bond
+    const anyFunded = game.player1.funded || game.player2.funded;
+    if (anyFunded) {
+      const tx = await escrowManager.settleBondGame({
+        gameId: game.id,
+        p1Address: game.player1.address,
+        p2Address: game.player2.address,
+        hitSats: result.hitSats,
+        p1HitsReceived: result.p1HitsReceived,
+        p2HitsReceived: result.p2HitsReceived,
+        forfeited: result.forfeited,
+        winnerSlot: result.winner,
+        platformCutPct,
+        maxSheep: MAX_SHEEP,
+      });
       if (tx.success) {
         settleTxid = tx.txid || '';
-        console.log(`💸 Settled game ${game.id}: ${result.winnerPayout}→winner, ${result.platformCut}→platform`);
+        breakdown = tx.breakdown;
+        console.log(`💸 Settled ${game.id.slice(0, 8)}: p1=${tx.breakdown?.p1Payout} p2=${tx.breakdown?.p2Payout} platform=${tx.breakdown?.platformCut}`);
       } else {
         console.error(`❌ Settlement failed: ${tx.error}`);
       }
+    } else {
+      console.log(`⚠️  Game ${game.id.slice(0, 8)} ended with no funds in escrow — no settlement`);
     }
+
+    const winnerPayout = breakdown
+      ? (result.winner === 'player1' ? breakdown.p1Payout : breakdown.p2Payout)
+      : 0;
+    const loserPayout = breakdown
+      ? (result.winner === 'player1' ? breakdown.p2Payout : breakdown.p1Payout)
+      : 0;
 
     // Emit to both players
     const base = {
       winner: result.winner,
       reason: result.reason,
-      pot: result.pot,
+      forfeited: result.forfeited,
       settleTxid,
+      bondSats: result.bondSats,
+      hitSats: result.hitSats,
+      p1HitsReceived: result.p1HitsReceived,
+      p2HitsReceived: result.p2HitsReceived,
+      breakdown,
+      hitLog: result.hitLog,
     };
 
     io.to(winner.socketId).emit('game_over', {
-      ...base,
-      winnerPayout: result.winnerPayout,
+      ...base, yourPayout: winnerPayout,
       message: winMsg(result.reason, loser.username),
     });
     io.to(loser.socketId).emit('game_over', {
-      ...base,
-      winnerPayout: 0,
-      message: loseMsg(result.reason, winner.username),
+      ...base, yourPayout: loserPayout,
+      message: loseMsg(result.reason, winner.username, result.forfeited),
     });
 
     // Record to DB
     try {
       await db.recordGameEnd(
         game.id, result.winnerAddress, result.reason,
-        result.pot, result.winnerPayout, result.platformCut, settleTxid,
+        /* pot */ (breakdown?.available || 0),
+        winnerPayout, breakdown?.platformCut || 0, settleTxid,
         { hits: game.player1.hits, misses: game.player1.misses, sheepLeft: game.player1.sheepRemaining },
         { hits: game.player2.hits, misses: game.player2.misses, sheepLeft: game.player2.sheepRemaining },
       );
     } catch (err) { console.error('DB record failed:', err); }
 
-    // Clean up any pending revocations for this game
     pendingRevocations.delete(`${game.id}:player1`);
     pendingRevocations.delete(`${game.id}:player2`);
 
-    // Reset lobby status for both players
     lobbyManager.setStatus(winner.socketId, 'idle');
     lobbyManager.setStatus(loser.socketId, 'idle');
     broadcastLobby();
 
     setTimeout(() => gameManager.removeGame(game.id), 60_000);
+  }
+
+  // ==========================================================================
+  // EVENT PAYLOAD HELPER
+  // ==========================================================================
+  function emitMatchFound(io: Server, game: GameState, socketId: string, role: PlayerSlot) {
+    const oppSlot = role === 'player1' ? 'player2' : 'player1';
+    const opp = game[oppSlot];
+    io.to(socketId).emit('match_found', {
+      gameId: game.id,
+      opponent: { username: opp.username, address: opp.address },
+      role,
+      tier: { name: game.tier.name, hitCents: game.tier.hitCents },
+      hitSats: game.hitSats,
+      bondSats: game.bondSats,
+      escrowAddress: escrowManager.getGameAddress(game.id),
+      bsvPrice: game.bsvPriceAtStart,
+      fundingTimeoutMs: game.fundingTimeoutMs,
+    });
   }
 
   function winMsg(reason: string, opp: string): string {
@@ -717,19 +719,24 @@ export function setupSocketHandlers(io: Server): void {
       disconnect: `${opp} disconnected. You win!`,
       forfeit: `${opp} forfeited!`,
       timeout: `${opp} ran out of time!`,
-      insufficient_funds: `${opp} ran out of funds!`,
+      funding_timeout: `${opp} didn't fund in time.`,
     };
     return m[reason] || 'You won!';
   }
 
-  function loseMsg(reason: string, opp: string): string {
+  function loseMsg(reason: string, opp: string, forfeited: boolean): string {
+    if (forfeited) {
+      const m: Record<string, string> = {
+        forfeit: `You forfeited — entire bond lost.`,
+        disconnect: `You didn't reconnect in time — bond forfeited.`,
+        funding_timeout: `Funding deadline expired — bond forfeited.`,
+      };
+      return m[reason] || `Forfeit — bond lost.`;
+    }
     const m: Record<string, string> = {
-      all_sheep_sunk: `${opp} destroyed all your sheep!`,
-      disconnect: 'You disconnected and lost.',
-      forfeit: 'You forfeited.',
-      timeout: 'You ran out of time!',
-      insufficient_funds: 'You ran out of funds!',
+      all_sheep_sunk: `${opp} sunk all your sheep.`,
+      timeout: `Time ran out on your turn.`,
     };
-    return m[reason] || 'You lost.';
+    return m[reason] || 'You lost!';
   }
 }

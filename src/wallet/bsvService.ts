@@ -423,24 +423,58 @@ class EscrowManager {
   }
 
   /**
-   * Settle a game: sweep escrow UTXOs → winner + platform wallet.
-   * Fee is paid from escrow. Remaining is split proportionally.
+   * Settle a game under the bond model.
+   *
+   * Normal end (all_sheep_sunk / timeout):
+   *   Each player P gets:
+   *     refund = (MAX_SHEEP - P.hitsReceived) × hitSats   (unused bond)
+   *     earned = P.hitsLanded × hitSats                    (from opponent's bond)
+   *   Platform takes `platformCutPct` of the TOTAL earned amount only.
+   *   Tx fee is deducted first from the total distributable.
+   *
+   * Forfeit end (forfeit / disconnect / funding_timeout):
+   *   Forfeiter gets 0. Opponent + platform split the entire escrow.
+   *   Platform takes `platformCutPct` of the escrow.
    */
-  async settle(
-    gameId: string,
-    winnerAddress: string,
-    winnerPayout: number,
-    platformCut: number,
-  ): Promise<{ success: boolean; txid?: string; error?: string }> {
+  async settleBondGame(args: {
+    gameId: string;
+    p1Address: string;
+    p2Address: string;
+    hitSats: number;
+    p1HitsReceived: number;
+    p2HitsReceived: number;
+    forfeited: boolean;
+    winnerSlot: 'player1' | 'player2';
+    platformCutPct: number;
+    maxSheep: number;
+  }): Promise<{
+    success: boolean;
+    txid?: string;
+    error?: string;
+    breakdown?: {
+      p1Payout: number;
+      p2Payout: number;
+      platformCut: number;
+      fee: number;
+      available: number;
+    };
+  }> {
     if (!this.initialized) return { success: false, error: 'EscrowManager not initialized' };
 
     const finalWallet = process.env.FINAL_WALLET_ADDRESS || '';
     if (!finalWallet) return { success: false, error: 'FINAL_WALLET_ADDRESS not set' };
 
+    const {
+      gameId, p1Address, p2Address,
+      hitSats, p1HitsReceived, p2HitsReceived,
+      forfeited, winnerSlot, platformCutPct, maxSheep,
+    } = args;
+    const cutFrac = Math.max(0, Math.min(1, platformCutPct / 100));
+
     const pk = this.deriveGameKey(gameId);
     const escrowAddr = pk.toPublicKey().toAddress(BSV_NETWORK);
 
-    console.log(`🔑 Settling game ${gameId.slice(0, 8)}... escrow: ${escrowAddr}`);
+    console.log(`🔑 Settling game ${gameId.slice(0, 8)}... escrow: ${escrowAddr} forfeited=${forfeited}`);
 
     try {
       const utxos = await fetchUTXOs(escrowAddr);
@@ -448,27 +482,69 @@ class EscrowManager {
 
       const available = utxos.reduce((s, u) => s + u.satoshis, 0);
 
-      // Fee estimation: 0.15 sats/byte, min 500
+      // Fee estimate — assume up to 4 outputs (p1, p2, platform, OP_RETURN)
       const estimatedSize = utxos.length * 150 + 4 * 34 + 10;
       const feeEstimate = Math.max(Math.ceil(estimatedSize * 0.15), 500);
-
-      console.log(`📊 Settlement: ${utxos.length} inputs, ${available} sats, est ${estimatedSize}B, fee ${feeEstimate}`);
-
-      // Fee comes out of escrow first, then split remaining proportionally
       const distributable = available - feeEstimate;
 
       if (distributable < DUST_LIMIT) {
-        return { success: false, error: `Escrow too low after fee: ${available} - ${feeEstimate} = ${distributable}` };
+        return { success: false, error: `Escrow too low after fee: ${available} - ${feeEstimate}` };
       }
 
-      // Split based on actual funds available, not expected amounts
-      const totalExpected = winnerPayout + platformCut;
-      const winnerShare = totalExpected > 0 ? winnerPayout / totalExpected : 0.5;
-      const adjWinner = Math.floor(distributable * winnerShare);
-      const adjPlatform = distributable - adjWinner;
+      // ---- Compute payouts ----
+      let p1Payout = 0;
+      let p2Payout = 0;
+      let platformCut = 0;
 
-      console.log(`💰 Distributable: ${distributable} sats | Winner: ${adjWinner} (${Math.round(winnerShare * 100)}%) | Platform: ${adjPlatform}`);
+      if (forfeited) {
+        // Winner takes all minus platform cut
+        platformCut = Math.floor(distributable * cutFrac);
+        const winnerPayout = distributable - platformCut;
+        if (winnerSlot === 'player1') p1Payout = winnerPayout;
+        else p2Payout = winnerPayout;
+      } else {
+        // Normal end: refund unused bond + earned hits, minus platform cut on earned
+        const p1Refund = Math.max(0, (maxSheep - p1HitsReceived) * hitSats);
+        const p2Refund = Math.max(0, (maxSheep - p2HitsReceived) * hitSats);
+        // A player earns hitSats for each hit they LANDED (= opponent's hitsReceived)
+        const p1Earned = p2HitsReceived * hitSats;
+        const p2Earned = p1HitsReceived * hitSats;
 
+        const totalEarned = p1Earned + p2Earned;
+        platformCut = Math.floor(totalEarned * cutFrac);
+
+        const targetP1 = p1Refund + Math.max(0, p1Earned - Math.floor(platformCut * (totalEarned > 0 ? p1Earned / totalEarned : 0)));
+        const targetP2 = p2Refund + Math.max(0, p2Earned - Math.floor(platformCut * (totalEarned > 0 ? p2Earned / totalEarned : 0)));
+
+        const target = targetP1 + targetP2 + platformCut;
+
+        if (target <= distributable) {
+          // Perfect path — distribute target, any excess (rare, rounding) goes to platform
+          p1Payout = targetP1;
+          p2Payout = targetP2;
+          platformCut = distributable - p1Payout - p2Payout;
+        } else {
+          // Not enough funds (e.g. partial deposits?) — scale proportionally
+          const scale = distributable / target;
+          p1Payout = Math.floor(targetP1 * scale);
+          p2Payout = Math.floor(targetP2 * scale);
+          platformCut = distributable - p1Payout - p2Payout;
+        }
+      }
+
+      // Enforce dust limit — fold dust into platform
+      if (p1Payout > 0 && p1Payout < DUST_LIMIT) { platformCut += p1Payout; p1Payout = 0; }
+      if (p2Payout > 0 && p2Payout < DUST_LIMIT) { platformCut += p2Payout; p2Payout = 0; }
+      if (platformCut < DUST_LIMIT && (p1Payout > 0 || p2Payout > 0)) {
+        // Give dust platform cut to the larger winner
+        if (p1Payout >= p2Payout) p1Payout += platformCut;
+        else p2Payout += platformCut;
+        platformCut = 0;
+      }
+
+      console.log(`💰 Settlement breakdown: p1=${p1Payout}, p2=${p2Payout}, platform=${platformCut}, fee=${feeEstimate}`);
+
+      // ---- Build tx ----
       const tx = new Transaction();
       for (const u of utxos) {
         const rawHex = await fetchTxHexWithRetry(u.txid);
@@ -481,39 +557,36 @@ class EscrowManager {
         });
       }
 
-      // Winner payout
-      if (adjWinner > DUST_LIMIT) {
-        tx.addOutput({ lockingScript: new P2PKH().lock(winnerAddress), satoshis: adjWinner });
+      if (p1Payout >= DUST_LIMIT) {
+        tx.addOutput({ lockingScript: new P2PKH().lock(p1Address), satoshis: p1Payout });
+      }
+      if (p2Payout >= DUST_LIMIT) {
+        tx.addOutput({ lockingScript: new P2PKH().lock(p2Address), satoshis: p2Payout });
+      }
+      if (platformCut >= DUST_LIMIT) {
+        tx.addOutput({ lockingScript: new P2PKH().lock(finalWallet), satoshis: platformCut });
       }
 
-      // Platform payout
-      if (adjPlatform > DUST_LIMIT) {
-        tx.addOutput({ lockingScript: new P2PKH().lock(finalWallet), satoshis: adjPlatform });
-      }
-
-      // OP_RETURN game record
+      // Compact OP_RETURN summary
       tx.addOutput({ lockingScript: opReturn(JSON.stringify({
-        p: 'HERDSWACKER', a: 'SETTLE', g: gameId.slice(0, 8),
-        e: escrowAddr.slice(0, 8), w: winnerAddress.slice(0, 8),
-        wp: adjWinner, pc: adjPlatform, fee: feeEstimate,
+        p: 'FLOCKWARS', a: 'SETTLE', g: gameId.slice(0, 8),
+        hs: hitSats,
+        p1h: p1HitsReceived, p2h: p2HitsReceived,
+        p1p: p1Payout, p2p: p2Payout, pc: platformCut,
+        ff: forfeited ? 1 : 0, w: winnerSlot === 'player1' ? 1 : 2,
       })), satoshis: 0 });
 
-      // Change back to escrow (shouldn't have any, but just in case)
-      const totalOut = (adjWinner > DUST_LIMIT ? adjWinner : 0) + (adjPlatform > DUST_LIMIT ? adjPlatform : 0);
-      const change = available - totalOut - feeEstimate;
-      if (change > DUST_LIMIT) {
-        tx.addOutput({ lockingScript: new P2PKH().lock(escrowAddr), satoshis: change });
-      }
-
       await tx.sign();
-
       const result = await broadcastRawTx(tx.toHex());
-      if (result.success) {
-        console.log(`💸 Settlement: ${adjWinner} → winner, ${adjPlatform} → platform, fee ${feeEstimate} (${result.txid})`);
-        return { success: true, txid: result.txid };
+      if (!result.success) {
+        return { success: false, error: result.error || 'Settlement broadcast failed' };
       }
 
-      return { success: false, error: result.error || 'Settlement broadcast failed' };
+      return {
+        success: true,
+        txid: result.txid,
+        breakdown: { p1Payout, p2Payout, platformCut, fee: feeEstimate, available },
+      };
     } catch (err: any) {
       return { success: false, error: err.message || err.toString() || JSON.stringify(err) };
     }
