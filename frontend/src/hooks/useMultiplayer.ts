@@ -128,6 +128,7 @@ interface ActiveGameInfo {
   bondSats: number;
   stakeTier: number;
   savedAt: number;
+  rejoinToken: string; // server-issued secret; address alone is public
 }
 
 function saveActiveGame(info: ActiveGameInfo): void {
@@ -159,6 +160,10 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
   const socketRef = useRef<Socket | null>(null);
   const myRoleRef = useRef<PlayerRole>('player1');
   const addressRef = useRef<string>('');
+  // Socket handlers are registered once; read callbacks through a ref so they
+  // always see the latest closure instead of the one from the first render.
+  const callbacksRef = useRef<MultiplayerCallbacks>(callbacks);
+  useEffect(() => { callbacksRef.current = callbacks; });
 
   const [isConnected, setIsConnected] = useState(false);
   const [gamePhase, setGamePhase] = useState<GamePhase>('connect');
@@ -199,11 +204,15 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     console.log(`🔄 Attempting reconnect to game ${saved.gameId.slice(0, 8)}...`);
     setIsReconnecting(true);
     setMessage('Reconnecting to game...');
-    socket.emit('reconnect_game', { gameId: saved.gameId, address: addr });
+    socket.emit('reconnect_game', { gameId: saved.gameId, address: addr, rejoinToken: saved.rejoinToken || '' });
   }, []);
 
   const connect = useCallback(() => {
-    if (socketRef.current?.connected) return;
+    if (socketRef.current) {
+      // Never open a second socket for this tab. If socket.io gave up auto-reconnecting, retry it.
+      if (!socketRef.current.connected && !socketRef.current.active) socketRef.current.connect();
+      return;
+    }
 
     const socket = io(BACKEND_URL, {
       transports: ['websocket', 'polling'],
@@ -246,7 +255,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     // MATCH FOUND → transition to FUNDING phase
     // ====================================================================
     socket.on('match_found', (data) => {
-      const { gameId: gid, opponent, role, escrowAddress: escrow, hitSats: hs, bondSats: bs, bsvPrice: px, fundingTimeoutMs: fto } = data;
+      const { gameId: gid, opponent, role, escrowAddress: escrow, hitSats: hs, bondSats: bs, bsvPrice: px, fundingTimeoutMs: fto, rejoinToken: rt } = data;
       setGameId(gid);
       setOpponentName(opponent.username);
       setOpponentAddress(opponent.address);
@@ -279,9 +288,10 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
         bondSats: bs,
         stakeTier: 0,
         savedAt: Date.now(),
+        rejoinToken: rt || '',
       });
 
-      callbacks.onMatchFound(data);
+      callbacksRef.current.onMatchFound(data);
     });
 
     // ====================================================================
@@ -290,24 +300,24 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     socket.on('funding_progress', (data: { p1Funded: boolean; p2Funded: boolean; self: boolean }) => {
       setMyFunded(myRoleRef.current === 'player1' ? data.p1Funded : data.p2Funded);
       setOpponentFunded(myRoleRef.current === 'player1' ? data.p2Funded : data.p1Funded);
-      callbacks.onFundingProgress(data);
+      callbacksRef.current.onFundingProgress(data);
     });
 
     socket.on('funding_complete', (data) => {
       setGamePhase('placement');
       setMessage('Both players funded — place your sheep!');
-      callbacks.onFundingComplete(data);
+      callbacksRef.current.onFundingComplete(data);
     });
 
     socket.on('funding_cancelled', (data) => {
       setMessage(data.reason || 'Funding cancelled');
       clearActiveGame();
-      callbacks.onFundingCancelled(data);
+      callbacksRef.current.onFundingCancelled(data);
     });
 
     socket.on('funding_error', (data) => {
       setMessage(`Bond deposit failed: ${data.error}`);
-      callbacks.onFundingError(data);
+      callbacksRef.current.onFundingError(data);
     });
 
     // ====================================================================
@@ -316,7 +326,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     socket.on('opponent_ready', () => {
       setOpponentReady(true);
       setMessage('Opponent is ready! Waiting for you...');
-      callbacks.onOpponentReady();
+      callbacksRef.current.onOpponentReady();
     });
 
     socket.on('game_start', (data) => {
@@ -327,7 +337,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       setMessage(isMyTurn ? 'Your turn! Fire at will!' : "Opponent's turn...");
       setTurnSecondsLeft(null);
       soundManager.speakRandom('startGame');
-      callbacks.onGameStart(data);
+      callbacksRef.current.onGameStart(data);
     });
 
     // ====================================================================
@@ -337,14 +347,14 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       if (data.result === 'miss') setMyMisses(p => p + 1);
       setOpponentHitsReceived(data.opponentHitsReceived);
       if (data.logEntry) setHitLog(prev => [...prev, data.logEntry]);
-      callbacks.onShotResult(data);
+      callbacksRef.current.onShotResult(data);
     });
 
     socket.on('opponent_shot', (data) => {
       if (data.result === 'miss') setOpponentMisses(p => p + 1);
       setMyHitsReceived(data.hitsReceived);
       if (data.logEntry) setHitLog(prev => [...prev, data.logEntry]);
-      callbacks.onOpponentShot(data);
+      callbacksRef.current.onOpponentShot(data);
     });
 
     // ====================================================================
@@ -356,7 +366,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       setCurrentTurn(isMyTurn ? 'player' : 'opponent');
       setMessage(isMyTurn ? 'Your turn!' : "Opponent's turn...");
       setTurnSecondsLeft(null);
-      callbacks.onTurnChange(data);
+      callbacksRef.current.onTurnChange(data);
     });
 
     socket.on('turn_countdown', (data: { secondsLeft: number; currentTurn: PlayerRole }) => {
@@ -364,7 +374,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       if (data.currentTurn === myRoleRef.current) {
         setTurnSecondsLeft(data.secondsLeft);
       }
-      callbacks.onTurnCountdown(data);
+      callbacksRef.current.onTurnCountdown(data);
     });
 
     // ====================================================================
@@ -389,7 +399,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
         soundManager.speakRandom('defeat');
       }
 
-      callbacks.onGameOver(data);
+      callbacksRef.current.onGameOver(data);
     });
 
     // ====================================================================
@@ -403,7 +413,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
         soundManager.speakPlatform('platformGameEnd');
       }
       setMessage(data.message);
-      callbacks.onOpponentDisconnected(data);
+      callbacksRef.current.onOpponentDisconnected(data);
     });
 
     socket.on('opponent_reconnected', () => setMessage('Opponent reconnected!'));
@@ -447,9 +457,10 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
           bondSats: gs.bondSats,
           stakeTier: 0,
           savedAt: Date.now(),
+          rejoinToken: gs.rejoinToken || loadActiveGame()?.rejoinToken || '',
         });
 
-        callbacks.onReconnected?.(gs);
+        callbacksRef.current.onReconnected?.(gs);
       } else {
         clearActiveGame();
         setMessage(data.error === 'Game not found' ? '' : `Reconnect failed: ${data.error}`);
@@ -462,11 +473,11 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     // ====================================================================
     socket.on('error', (data) => {
       setMessage(`Error: ${data.message}`);
-      callbacks.onError(data);
+      callbacksRef.current.onError(data);
     });
 
     socketRef.current = socket;
-  }, [callbacks, attemptReconnect]);
+  }, [attemptReconnect]);
 
   // ========================================================================
   // ACTIONS
@@ -506,7 +517,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
   }, []);
 
   const reconnectGame = useCallback((gameId: string, address: string) => {
-    socketRef.current?.emit('reconnect_game', { gameId, address });
+    socketRef.current?.emit('reconnect_game', { gameId, address, rejoinToken: loadActiveGame()?.rejoinToken || '' });
   }, []);
 
   const checkPendingReconnect = useCallback((): boolean => loadActiveGame() !== null, []);

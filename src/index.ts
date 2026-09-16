@@ -34,7 +34,11 @@ async function main() {
 
   // Escrow manager (per-game HD derivation)
   const escrowOk = escrowManager.init();
-  if (!escrowOk) console.warn('⚠️  No escrow master seed — payments will fail');
+  if (!escrowOk) {
+    // Without the seed the first match throws inside a socket handler; refuse to start instead
+    console.error('ESCROW_MASTER_SEED is required - refusing to start');
+    process.exit(1);
+  }
 
   // BSV price
   const bsvPrice = await priceService.getPrice();
@@ -61,5 +65,13 @@ async function main() {
     console.log('============================================');
   });
 }
+
+// Game state lives in memory: a crash strands every live escrow. Log and keep serving.
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled rejection:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+});
 
 main().catch(err => { console.error('❌ Fatal:', err); process.exit(1); });

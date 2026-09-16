@@ -142,7 +142,7 @@ router.get('/api/balance/:address', async (req: Request, res: Response) => {
 // WOC PROXY — AUTHENTICATED — avoids CORS issues for browser clients
 // ============================================================================
 
-const WOC_BASE = 'https://api.whatsonchain.com/v1/bsv/main';
+const WOC_BASE = `https://api.whatsonchain.com/v1/bsv/${(process.env.BSV_NETWORK || 'main') === 'main' ? 'main' : 'test'}`;
 
 // Bounded caches — prevent unbounded memory growth
 const txHexCache = new LRUCache<string>(10_000);        // TX hex never changes

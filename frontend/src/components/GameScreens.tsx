@@ -7,7 +7,7 @@ import {
   Wallet, Trophy, Crosshair, Clock,
   Swords, Wind, Flame, Lock, Hexagon,
   Skull, Target, Coins, Landmark,
-  Check, Pause, RefreshCw, Eye,
+  Check, Pause, RefreshCw, Eye, TriangleAlert,
 } from 'lucide-react';
 import { GameLogo, AlertIcon, InfoIcon } from './GameIcons';
 import { MAX_SHEEP, STAKE_TIERS, BACKEND_URL } from '../constants';
@@ -344,7 +344,7 @@ export function LobbyScreen(props: LobbyScreenProps) {
 
         {balance < 250 && (
           <div className="balance-warning">
-            <AlertIcon size={14} className="icon-inline icon-red" /> Need funds to play. Server checks your balance before matching.
+            <TriangleAlert size={14} /> Need funds to play.
           </div>
         )}
       </div>
@@ -495,7 +495,7 @@ export function RulesModal({ onClose }: RulesModalProps) {
         <ul>
           <li><Wallet size={14} className="icon-inline" /> Player A — your wallet (client-side)</li>
           <li><Wallet size={14} className="icon-inline" /> Player B — opponent's wallet (client-side)</li>
-          <li><Lock size={14} className="icon-inline" /> Escrow — server collects miss fees, settles at game end</li>
+          <li><Lock size={14} className="icon-inline" /> Escrow — holds both bonds, settles at game end</li>
           <li><Landmark size={14} className="icon-inline" /> Final Wallet — platform revenue</li>
         </ul>
         <button className="btn btn-primary" onClick={onClose}>Got it!</button>

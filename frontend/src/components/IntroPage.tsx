@@ -48,11 +48,11 @@ export default function IntroPage({ onGetStarted }: IntroPageProps) {
         {/* Description */}
         <div className="intro-description">
           <p>
-            Hide your herd. Hunt theirs. Every shot costs real satoshis — 
-            misses fill the pot, hits punish the defender. The last shepherd 
-            standing takes 80% of the escrow. All payments settle live on the 
-            BSV blockchain. No accounts. No middlemen. Just your wallet 
-            and your wits.
+            Hide your herd. Hunt theirs. Both players post a bond up front, then every hit 
+            moves real satoshis from the defender to the shooter. Misses are free. 
+            Sink all ten enemy sheep and take the pot, minus a 5% platform cut. All 
+            payments settle live on the BSV blockchain. No accounts. No middlemen. 
+            Just your wallet and your wits.
           </p>
         </div>
 
@@ -62,7 +62,7 @@ export default function IntroPage({ onGetStarted }: IntroPageProps) {
             <div className="step-icon"><Hexagon size={22} /></div>
             <div className="step-text">
               <span className="step-label">Place</span>
-              <span className="step-desc">Hide 14 sheep across 4 herds on a hex grid</span>
+              <span className="step-desc">Hide 10 sheep across 4 herds on a hex grid</span>
             </div>
           </div>
 
@@ -70,7 +70,7 @@ export default function IntroPage({ onGetStarted }: IntroPageProps) {
             <div className="step-icon"><Target size={22} /></div>
             <div className="step-text">
               <span className="step-label">Shoot</span>
-              <span className="step-desc">Hide 10 sheep across 4 herds on a hex grid</span>
+              <span className="step-desc">Take turns firing at the enemy grid. 60 seconds per shot</span>
             </div>
           </div>
 
@@ -78,7 +78,7 @@ export default function IntroPage({ onGetStarted }: IntroPageProps) {
             <div className="step-icon"><Coins size={22} /></div>
             <div className="step-text">
               <span className="step-label">Pay</span>
-              <span className="step-desc">Miss → you pay the escrow. Hit → defender pays you</span>
+              <span className="step-desc">Hit → defender pays you. Miss → free</span>
             </div>
           </div>
 
@@ -86,7 +86,7 @@ export default function IntroPage({ onGetStarted }: IntroPageProps) {
             <div className="step-icon"><Trophy size={22} /></div>
             <div className="step-text">
               <span className="step-label">Win</span>
-              <span className="step-desc">Destroy all enemy sheep to claim 80% of the pot</span>
+              <span className="step-desc">Sink all 10 enemy sheep to claim the pot</span>
             </div>
           </div>
         </div>

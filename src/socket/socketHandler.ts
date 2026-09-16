@@ -20,6 +20,18 @@ function rateCheck(socket: Socket, event: string): boolean {
   return true;
 }
 
+/** Payload shape guard — every handler must pass through this before touching `data` */
+function isObj(d: unknown): d is Record<string, any> {
+  return typeof d === 'object' && d !== null;
+}
+
+function badPayload(socket: Socket): void {
+  socket.emit('error', { message: 'Bad payload' });
+}
+
+// Events whose payloads must never reach the logs (sheep placements are secret)
+const REDACTED_EVENTS = new Set(['player_ready']);
+
 // Track pending session revocations so we can cancel them on reconnect
 const pendingRevocations = new Map<string, NodeJS.Timeout>();
 const REVOCATION_DELAY_MS = 125_000;
@@ -66,10 +78,12 @@ export function setupSocketHandlers(io: Server): void {
     await handleGameEnd(game, gameManager.endGame(game, winnerSlot, 'timeout'));
   };
 
-  gameManager.onFundingTimeout = async (gameId) => {
-    const game = gameManager.getGame(gameId);
-    if (!game) return;
-    // If nobody funded or only one funded → the funder (or no one) wins
+  /**
+   * Cancel a game that never left the funding phase. Whoever funded gets their
+   * bond back in full (no platform cut — see handleGameEnd refundOnly).
+   */
+  async function cancelFunding(game: GameState, reason: string): Promise<void> {
+    if (game.phase !== 'funding') return;
     const p1Funded = game.player1.funded;
     const p2Funded = game.player2.funded;
     const winnerSlot: PlayerSlot =
@@ -77,15 +91,15 @@ export function setupSocketHandlers(io: Server): void {
       p2Funded && !p1Funded ? 'player2' :
       'player1'; // tie-break — nobody gets anything anyway in this case
     const result = gameManager.endGame(game, winnerSlot, 'funding_timeout');
-    io.to(game.player1.socketId).emit('funding_cancelled', {
-      reason: 'Funding deadline expired',
-      p1Funded, p2Funded,
-    });
-    io.to(game.player2.socketId).emit('funding_cancelled', {
-      reason: 'Funding deadline expired',
-      p1Funded, p2Funded,
-    });
+    io.to(game.player1.socketId).emit('funding_cancelled', { reason, p1Funded, p2Funded });
+    io.to(game.player2.socketId).emit('funding_cancelled', { reason, p1Funded, p2Funded });
     await handleGameEnd(game, result);
+  }
+
+  gameManager.onFundingTimeout = async (gameId) => {
+    const game = gameManager.getGame(gameId);
+    if (!game) return;
+    await cancelFunding(game, 'Funding deadline expired');
   };
 
   gameManager.onDisconnectTimeout = async (gameId, winnerSlot, loserSlot) => {
@@ -136,21 +150,39 @@ export function setupSocketHandlers(io: Server): void {
     console.log(`🔌 ${socket.id} connected`);
 
     socket.onAny((event, ...args) => {
-      console.log(`📨 [${socket.id}] ${event}`, JSON.stringify(args).slice(0, 200));
+      const preview = REDACTED_EVENTS.has(event) ? '[redacted]' : JSON.stringify(args).slice(0, 200);
+      console.log(`📨 [${socket.id}] ${event}`, preview);
     });
+
+    // Every handler runs inside try/catch — a malformed payload or a failed
+    // network call must never take the whole process (and every escrow) down.
+    const on = (event: string, handler: (data: any) => void | Promise<void>) => {
+      socket.on(event, async (data: any) => {
+        try {
+          await handler(data);
+        } catch (err) {
+          console.error(`❌ [${socket.id}] ${event} handler failed:`, err);
+          socket.emit('error', { message: 'Server error' });
+        }
+      });
+    };
 
     // ========================================================================
     // FIND MATCH
     // ========================================================================
-    socket.on('find_match', async (data: {
+    on('find_match', async (data: {
       address: string; username: string; stakeTier: number;
     }) => {
       if (!rateCheck(socket, 'find_match')) return;
+      if (!isObj(data)) { badPayload(socket); return; }
       const { address, username, stakeTier } = data;
+
+      const existing = gameManager.getGameBySocket(socket.id);
+      if (existing && existing.phase !== 'gameover') { socket.emit('error', { message: 'Already in a game' }); return; }
 
       const tier = getTierByValue(stakeTier);
       if (!tier) { socket.emit('error', { message: 'Invalid tier' }); return; }
-      if (!username || username.length > 20) { socket.emit('error', { message: 'Bad username' }); return; }
+      if (typeof username !== 'string' || !username || username.length > 20) { socket.emit('error', { message: 'Bad username' }); return; }
       if (!/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(address)) {
         socket.emit('error', { message: 'Invalid BSV address' }); return;
       }
@@ -191,7 +223,7 @@ export function setupSocketHandlers(io: Server): void {
       }
     });
 
-    socket.on('cancel_matchmaking', () => {
+    on('cancel_matchmaking', () => {
       if (!rateCheck(socket, 'cancel_matchmaking')) return;
       matchmakingQueue.remove(socket.id);
       lobbyManager.setStatus(socket.id, 'idle');
@@ -203,10 +235,11 @@ export function setupSocketHandlers(io: Server): void {
     // LOBBY + CHALLENGES
     // ========================================================================
 
-    socket.on('join_lobby', async (data: { address: string; username: string }) => {
+    on('join_lobby', async (data: { address: string; username: string }) => {
       if (!rateCheck(socket, 'join_lobby')) return;
+      if (!isObj(data)) return;
       const { address, username } = data;
-      if (!username || username.length > 20) return;
+      if (typeof username !== 'string' || !username || username.length > 20) return;
       if (!address || !/^[13][a-km-zA-HJ-NP-Z1-9]{25,34}$/.test(address)) return;
 
       const clean = username.replace(/[<>&"']/g, '').trim();
@@ -226,15 +259,16 @@ export function setupSocketHandlers(io: Server): void {
       broadcastLobby();
     });
 
-    socket.on('get_lobby', () => {
+    on('get_lobby', () => {
       if (!rateCheck(socket, 'get_lobby')) return;
       const players = lobbyManager.getOnlinePlayers();
       const count = lobbyManager.getOnlineCount();
       socket.emit('lobby_update', { players, onlineCount: count });
     });
 
-    socket.on('challenge_player', (data: { toAddress: string; stakeTier: number }) => {
+    on('challenge_player', (data: { toAddress: string; stakeTier: number }) => {
       if (!rateCheck(socket, 'challenge_player')) return;
+      if (!isObj(data) || typeof data.toAddress !== 'string') { badPayload(socket); return; }
       const { toAddress, stakeTier } = data;
 
       const tier = getTierByValue(stakeTier);
@@ -264,8 +298,11 @@ export function setupSocketHandlers(io: Server): void {
       });
     });
 
-    socket.on('accept_challenge', async (data: { challengeId: string }) => {
+    on('accept_challenge', async (data: { challengeId: string }) => {
       if (!rateCheck(socket, 'accept_challenge')) return;
+      if (!isObj(data) || typeof data.challengeId !== 'string') { badPayload(socket); return; }
+      const existing = gameManager.getGameBySocket(socket.id);
+      if (existing && existing.phase !== 'gameover') { socket.emit('challenge_error', { error: 'Already in a game' }); return; }
 
       const result = lobbyManager.acceptChallenge(data.challengeId, socket.id);
       if (!result.success) {
@@ -311,8 +348,9 @@ export function setupSocketHandlers(io: Server): void {
       console.log(`🎮 Challenge: ${challenge.fromUsername} vs ${challenge.toUsername} @ ${tier.name} (bond ${game.bondSats} sats each)`);
     });
 
-    socket.on('decline_challenge', (data: { challengeId: string }) => {
+    on('decline_challenge', (data: { challengeId: string }) => {
       if (!rateCheck(socket, 'decline_challenge')) return;
+      if (!isObj(data) || typeof data.challengeId !== 'string') return;
       const result = lobbyManager.declineChallenge(data.challengeId, socket.id);
       if (!result.success) return;
       const challenge = result.challenge!;
@@ -323,17 +361,18 @@ export function setupSocketHandlers(io: Server): void {
       socket.emit('challenge_declined_ack', { challengeId: challenge.id });
     });
 
-    socket.on('cancel_challenge', (data: { challengeId: string }) => {
+    on('cancel_challenge', (data: { challengeId: string }) => {
       if (!rateCheck(socket, 'cancel_challenge')) return;
       lobbyManager.cancelChallengesFrom(socket.id);
-      socket.emit('challenge_cancelled_ack', { challengeId: data.challengeId });
+      socket.emit('challenge_cancelled_ack', { challengeId: isObj(data) ? data.challengeId : undefined });
     });
 
     // ========================================================================
     // FUND BOND — client sends signed raw tx depositing bond to escrow
     // ========================================================================
-    socket.on('fund_game', async (data: { rawTxHex: string }) => {
+    on('fund_game', async (data: { rawTxHex: string }) => {
       if (!rateCheck(socket, 'fund_game')) return;
+      if (!isObj(data) || typeof data.rawTxHex !== 'string') { badPayload(socket); return; }
       const game = gameManager.getGameBySocket(socket.id);
       if (!game) { socket.emit('error', { message: 'No active game' }); return; }
       if (game.phase !== 'funding') {
@@ -347,12 +386,24 @@ export function setupSocketHandlers(io: Server): void {
         socket.emit('error', { message: 'Already funded' });
         return;
       }
+      // The verify/broadcast below awaits several network calls; a second fund_game
+      // arriving meanwhile would pass the `funded` check and broadcast a second bond.
+      if (game[slot].fundingInFlight) {
+        socket.emit('error', { message: 'Bond deposit already in progress' });
+        return;
+      }
 
       const escrowAddr = escrowManager.getGameAddress(game.id);
-      const v = await verifyAndBroadcastTx(
-        data.rawTxHex, escrowAddr, game.bondSats,
-        game.id, game[slot].address,
-      );
+      game[slot].fundingInFlight = true;
+      let v: Awaited<ReturnType<typeof verifyAndBroadcastTx>>;
+      try {
+        v = await verifyAndBroadcastTx(
+          data.rawTxHex, escrowAddr, game.bondSats,
+          game.id, game[slot].address,
+        );
+      } finally {
+        game[slot].fundingInFlight = false;
+      }
       if (!v.verified) {
         socket.emit('funding_error', { error: v.error || 'Bond verification failed' });
         return;
@@ -394,8 +445,12 @@ export function setupSocketHandlers(io: Server): void {
     // ========================================================================
     // PLACEMENT — submit sheep positions
     // ========================================================================
-    socket.on('player_ready', (data: { positions: { row: number; col: number }[] }) => {
+    on('player_ready', (data: { positions: { row: number; col: number }[] }) => {
       if (!rateCheck(socket, 'player_ready')) return;
+      if (!isObj(data) || !Array.isArray(data.positions) ||
+          !data.positions.every((p: unknown) => isObj(p) && Number.isInteger(p.row) && Number.isInteger(p.col))) {
+        badPayload(socket); return;
+      }
       const result = gameManager.submitSheepPositions(socket.id, data.positions);
       if (!result.success) { socket.emit('error', { message: result.error }); return; }
 
@@ -421,8 +476,12 @@ export function setupSocketHandlers(io: Server): void {
     // ========================================================================
     // FIRE SHOT — resolves immediately, no per-shot tx
     // ========================================================================
-    socket.on('fire_shot', async (data: { position: { row: number; col: number } }) => {
+    on('fire_shot', async (data: { position: { row: number; col: number } }) => {
       if (!rateCheck(socket, 'fire_shot')) return;
+      if (!isObj(data) || !isObj(data.position) ||
+          !Number.isInteger(data.position.row) || !Number.isInteger(data.position.col)) {
+        badPayload(socket); return;
+      }
       const game = gameManager.getGameBySocket(socket.id);
       if (!game) { socket.emit('error', { message: 'No active game' }); return; }
 
@@ -484,7 +543,7 @@ export function setupSocketHandlers(io: Server): void {
     // ========================================================================
     // FORFEIT / LEAVE
     // ========================================================================
-    socket.on('forfeit', async () => {
+    on('forfeit', async () => {
       if (!rateCheck(socket, 'forfeit')) return;
       const result = gameManager.forfeit(socket.id);
       if (!result) return;
@@ -494,14 +553,35 @@ export function setupSocketHandlers(io: Server): void {
       await handleGameEnd(game, result.result);
     });
 
-    socket.on('leave_game', () => { socket.emit('forfeit'); });
+    // Leaving during funding cancels the match (funder refunded in full);
+    // leaving a live game is a forfeit. (Previously this emitted 'forfeit' TO the
+    // client, which has no such listener — the server kept the game alive.)
+    on('leave_game', async () => {
+      if (!rateCheck(socket, 'leave_game')) return;
+      const game = gameManager.getGameBySocket(socket.id);
+      if (!game || game.phase === 'gameover') return;
+      if (game.phase === 'funding') {
+        const slot = gameManager.getSlot(game, socket.id);
+        const who = slot ? game[slot].username : 'Opponent';
+        await cancelFunding(game, `${who} left before funding completed`);
+        return;
+      }
+      const result = gameManager.forfeit(socket.id);
+      if (!result) return;
+      stopCountdown(game.id);
+      await handleGameEnd(game, result.result);
+    });
 
     // ========================================================================
     // RECONNECT
     // ========================================================================
-    socket.on('reconnect_game', (data: { gameId: string; address: string }) => {
+    on('reconnect_game', (data: { gameId: string; address: string; rejoinToken: string }) => {
       if (!rateCheck(socket, 'reconnect_game')) return;
-      const result = gameManager.handleReconnect(socket.id, data.gameId, data.address);
+      if (!isObj(data) || typeof data.gameId !== 'string' || typeof data.address !== 'string' || typeof data.rejoinToken !== 'string') {
+        socket.emit('reconnect_result', { success: false, error: 'Bad payload' });
+        return;
+      }
+      const result = gameManager.handleReconnect(socket.id, data.gameId, data.address, data.rejoinToken);
       if (!result.success) {
         socket.emit('reconnect_result', { success: false, error: result.error });
         return;
@@ -538,6 +618,7 @@ export function setupSocketHandlers(io: Server): void {
           shotsFiredResults: Object.fromEntries(game[opp].shotsReceived),
           hitLog: game.hitLog,
           escrowAddress: escrowManager.getGameAddress(game.id),
+          rejoinToken: game[slot].rejoinToken,
         },
       });
       io.to(game[opp].socketId).emit('opponent_reconnected');
@@ -548,7 +629,7 @@ export function setupSocketHandlers(io: Server): void {
     // ========================================================================
     // DISCONNECT
     // ========================================================================
-    socket.on('disconnect', async () => {
+    on('disconnect', async () => {
       console.log(`🔌 ${socket.id} disconnected`);
       socketRateLimiter.cleanup(socket.id);
       matchmakingQueue.remove(socket.id);
@@ -585,7 +666,7 @@ export function setupSocketHandlers(io: Server): void {
     // ========================================================================
     // INFO
     // ========================================================================
-    socket.on('get_queue_info', () => {
+    on('get_queue_info', () => {
       if (!rateCheck(socket, 'get_queue_info')) return;
       socket.emit('queue_info', {
         queues: matchmakingQueue.getQueueSizes(),
@@ -593,7 +674,7 @@ export function setupSocketHandlers(io: Server): void {
       });
     });
 
-    socket.on('get_leaderboard', async () => {
+    on('get_leaderboard', async () => {
       if (!rateCheck(socket, 'get_leaderboard')) return;
       try { socket.emit('leaderboard', await db.getLeaderboard()); }
       catch { socket.emit('error', { message: 'Leaderboard failed' }); }
@@ -620,7 +701,7 @@ export function setupSocketHandlers(io: Server): void {
     // Only settle if at least one player actually funded their bond
     const anyFunded = game.player1.funded || game.player2.funded;
     if (anyFunded) {
-      const tx = await escrowManager.settleBondGame({
+      const settleArgs = {
         gameId: game.id,
         p1Address: game.player1.address,
         p2Address: game.player2.address,
@@ -631,13 +712,22 @@ export function setupSocketHandlers(io: Server): void {
         winnerSlot: result.winner,
         platformCutPct,
         maxSheep: MAX_SHEEP,
-      });
+        // A funding-phase cancel is not a real forfeit: the funder gets their own bond back in full
+        refundOnly: result.reason === 'funding_timeout',
+      };
+      // Retry a few times — the indexer often hasn't seen a seconds-old funding tx yet
+      let tx = await escrowManager.settleBondGame(settleArgs);
+      for (let attempt = 1; attempt <= 3 && !tx.success; attempt++) {
+        console.warn(`⚠️  Settlement attempt ${attempt} failed for ${game.id.slice(0, 8)}: ${tx.error} — retrying in 5s`);
+        await new Promise(r => setTimeout(r, 5_000));
+        tx = await escrowManager.settleBondGame(settleArgs);
+      }
       if (tx.success) {
         settleTxid = tx.txid || '';
         breakdown = tx.breakdown;
         console.log(`💸 Settled ${game.id.slice(0, 8)}: p1=${tx.breakdown?.p1Payout} p2=${tx.breakdown?.p2Payout} platform=${tx.breakdown?.platformCut}`);
       } else {
-        console.error(`❌ Settlement failed: ${tx.error}`);
+        console.error(`❌ SETTLEMENT FAILED for game ${game.id} (funds still at escrow ${escrowManager.getGameAddress(game.id)}) — run recover-escrow: ${tx.error}`);
       }
     } else {
       console.log(`⚠️  Game ${game.id.slice(0, 8)} ended with no funds in escrow — no settlement`);
@@ -673,8 +763,9 @@ export function setupSocketHandlers(io: Server): void {
       message: loseMsg(result.reason, winner.username, result.forfeited),
     });
 
-    // Record to DB
-    try {
+    // Record to DB — skipped when nobody funded, otherwise the tie-break 'winner'
+    // would get a win and the other player a loss for a match that never started
+    if (anyFunded) try {
       await db.recordGameEnd(
         game.id, result.winnerAddress, result.reason,
         /* pot */ (breakdown?.available || 0),
@@ -710,6 +801,7 @@ export function setupSocketHandlers(io: Server): void {
       escrowAddress: escrowManager.getGameAddress(game.id),
       bsvPrice: game.bsvPriceAtStart,
       fundingTimeoutMs: game.fundingTimeoutMs,
+      rejoinToken: game[role].rejoinToken, // only ever sent to the slot's own socket
     });
   }
 

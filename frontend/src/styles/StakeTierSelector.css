@@ -21,22 +21,6 @@
   overflow: hidden;
 }
 
-.tier-selector::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 2px;
-  background: repeating-linear-gradient(
-    90deg,
-    rgba(139, 90, 43, 0.4) 0px,
-    rgba(139, 90, 43, 0.4) 6px,
-    transparent 6px,
-    transparent 12px
-  );
-}
-
 .tier-selector.compact {
   padding: 0.5rem;
   max-width: 280px;
@@ -138,15 +122,18 @@
 }
 
 .tier-btn.selected {
-  border-color: #6da34d;
+  border-color: #f59e0b;
   background: 
     radial-gradient(circle at 50% 40%, rgba(109, 163, 77, 0.2) 0%, transparent 60%),
     linear-gradient(145deg, rgba(35, 55, 30, 0.95), rgba(20, 35, 18, 0.9));
-  box-shadow: 
-    0 0 14px rgba(109, 163, 77, 0.25),
-    0 3px 10px rgba(0, 0, 0, 0.3),
-    0 0 28px rgba(109, 163, 77, 0.08) inset;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.3);
   transform: translateY(-1px);
+}
+
+/* The global button:focus ring (index.css) would draw a second ring around the selected tier */
+.tier-btn:focus,
+.tier-btn:focus-visible {
+  outline: none;
 }
 
 .tier-btn:disabled {

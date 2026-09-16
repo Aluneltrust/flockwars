@@ -38,8 +38,9 @@ export default function FundingScreen({
   errorMessage,
 }: FundingScreenProps) {
   const [sending, setSending] = useState(false);
+  const [errorAtSend, setErrorAtSend] = useState<string | undefined>(undefined);
   const [error, setError] = useState('');
-  const [now, setNow] = useState(Date.now());
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 1000);
@@ -58,15 +59,27 @@ export default function FundingScreen({
 
   const handleFund = useCallback(async () => {
     setError('');
+    setErrorAtSend(errorMessage);
     setSending(true);
     try {
       await onRequestDeposit();
+      // onRequestDeposit resolves as soon as the tx is handed to the server, before
+      // the server has verified it. Stay disabled until myFunded flips or an error
+      // arrives — a second click here would broadcast a second bond.
     } catch (e: any) {
       setError(e?.message || 'Failed to sign bond tx');
-    } finally {
       setSending(false);
     }
-  }, [onRequestDeposit]);
+  }, [onRequestDeposit, errorMessage]);
+
+  // A server-side error that arrived after this attempt started re-enables the button;
+  // the timer is a safety net in case nothing ever comes back.
+  const isSending = sending && !(errorMessage && errorMessage !== errorAtSend);
+  useEffect(() => {
+    if (!sending) return;
+    const t = setTimeout(() => setSending(false), 30_000);
+    return () => clearTimeout(t);
+  }, [sending]);
 
   return (
     <div className="funding-screen" style={styles.root}>
@@ -116,13 +129,13 @@ export default function FundingScreen({
           {!myFunded ? (
             <button
               onClick={handleFund}
-              disabled={sending || remainingMs <= 0}
+              disabled={isSending || remainingMs <= 0}
               style={{
                 ...styles.btnPrimary,
-                ...(sending || remainingMs <= 0 ? styles.btnDisabled : {}),
+                ...(isSending || remainingMs <= 0 ? styles.btnDisabled : {}),
               }}
             >
-              {sending ? 'Signing…' : 'Deposit Bond'}
+              {isSending ? 'Submitting…' : 'Deposit Bond'}
             </button>
           ) : (
             <div style={styles.waitingBox}>

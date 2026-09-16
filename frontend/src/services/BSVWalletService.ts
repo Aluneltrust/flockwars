@@ -200,7 +200,7 @@ export class BSVWalletService {
 
         const utxoList = await response.json();
         utxoList.sort((a: any, b: any) => b.value - a.value);
-        const limitedList = utxoList.slice(0, 3);
+        const limitedList = utxoList.slice(0, 10); // 3 hid most of a wallet funded by small deposits
 
         // Fetch raw TXs sequentially to avoid rate limits
         const enrichedUtxos: UTXO[] = [];
@@ -251,8 +251,8 @@ export class BSVWalletService {
       if (total >= amount + NETWORK_FEE_SATS) break;
     }
 
-    if (total < amount) {
-      throw new Error(`Insufficient funds: need ${amount}, have ${total}`);
+    if (total < amount + NETWORK_FEE_SATS) {
+      throw new Error(`Insufficient funds: need ${amount + NETWORK_FEE_SATS} (incl. fee), have ${total}`);
     }
 
     return selected;
@@ -368,7 +368,7 @@ export class BSVWalletService {
 
         // Output 3: Change back to self
         const change = totalInput - amountSats - NETWORK_FEE_SATS;
-        if (change > DUST_LIMIT) {
+        if (change >= DUST_LIMIT) {
           tx.addOutput({
             lockingScript: new P2PKH().lock(this.getAddress()),
             satoshis: change,

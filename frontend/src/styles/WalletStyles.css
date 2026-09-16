@@ -235,6 +235,12 @@
   color: #d4a838;
 }
 
+/* The global button:focus ring (index.css) would outline a just-clicked tab */
+.wallet-tabs .tab:focus,
+.wallet-tabs .tab:focus-visible {
+  outline: none;
+}
+
 /* ============================================================================
    TAB CONTENT
    ============================================================================ */

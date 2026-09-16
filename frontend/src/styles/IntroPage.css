@@ -108,7 +108,7 @@
 .intro-tagline {
   margin: 0.5rem 0 0;
   font-size: 0.95rem;
-  color: #94a3b8;
+  color: #374151;
   letter-spacing: 2px;
   text-transform: uppercase;
   font-weight: 500;
@@ -123,7 +123,7 @@
 .intro-description p {
   font-size: 1rem;
   line-height: 1.7;
-  color: #cbd5e1;
+  color: #374151;
   margin: 0;
 }
 
@@ -186,7 +186,7 @@
 
 .step-desc {
   font-size: 0.78rem;
-  color: #94a3b8;
+  color: #ffffff;
   line-height: 1.4;
   margin-top: 1px;
 }
@@ -203,7 +203,7 @@
   gap: 0.6rem;
   flex-wrap: wrap;
   font-size: 0.75rem;
-  color: #7a8a9a;
+  color: #374151;
 }
 
 .stakes-item {
@@ -283,7 +283,7 @@
 .intro-footnote {
   margin-top: 1rem;
   font-size: 0.75rem;
-  color: rgba(148, 163, 184, 0.4);
+  color: #374151;
 }
 
 /* ============================================================================

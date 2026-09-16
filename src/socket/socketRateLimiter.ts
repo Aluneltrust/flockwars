@@ -17,6 +17,7 @@ const DEFAULT_LIMITS: Record<string, RateLimitConfig> = {
   submit_payment:       { maxRequests: 3,  windowMs: 5_000  },
   funds_added:          { maxRequests: 2,  windowMs: 10_000 },
   forfeit:              { maxRequests: 2,  windowMs: 10_000 },
+  fund_game:            { maxRequests: 2,  windowMs: 30_000 },
   reconnect_game:       { maxRequests: 3,  windowMs: 10_000 },
   get_queue_info:       { maxRequests: 5,  windowMs: 10_000 },
   get_leaderboard:      { maxRequests: 3,  windowMs: 10_000 },

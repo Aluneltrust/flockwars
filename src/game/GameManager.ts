@@ -10,6 +10,7 @@
 // ============================================================================
 
 import { v4 as uuidv4 } from 'uuid';
+import { randomBytes, timingSafeEqual } from 'crypto';
 import {
   MAX_SHEEP,
   StakeTierDef,
@@ -58,6 +59,8 @@ export interface PlayerState {
   hitsReceived: number; // opponent's hits on this player's sheep
   funded: boolean;      // deposited bond
   fundTxid: string | null;
+  fundingInFlight: boolean; // a fund_game verification is currently running
+  rejoinToken: string;  // secret issued at match time; required to reconnect into this slot
   connected: boolean;
   disconnectedAt: number | null;
 }
@@ -83,6 +86,7 @@ export interface GameState {
   winner: PlayerSlot | null;
   turnStartedAt: number;
   turnTimeoutMs: number;
+  pausedTurnRemainingMs: number | null; // turn clock frozen while a player is disconnected
 }
 
 export interface ShotResolution {
@@ -151,7 +155,8 @@ export class GameManager {
       sheepPositions: new Set(), sheepReady: false,
       shotsReceived: new Map(), sheepRemaining: MAX_SHEEP,
       shotsFired: 0, hits: 0, misses: 0, hitsReceived: 0,
-      funded: false, fundTxid: null,
+      funded: false, fundTxid: null, fundingInFlight: false,
+      rejoinToken: randomBytes(24).toString('hex'),
       connected: true, disconnectedAt: null,
     });
 
@@ -168,6 +173,7 @@ export class GameManager {
       startedAt: null, endedAt: null,
       endReason: null, winner: null,
       turnStartedAt: 0, turnTimeoutMs: this.TURN_TIMEOUT_MS,
+      pausedTurnRemainingMs: null,
     };
 
     this.games.set(gameId, game);
@@ -400,6 +406,10 @@ export class GameManager {
     game[slot].disconnectedAt = Date.now();
     const winner = this.opponentSlot(slot);
 
+    // Freeze the turn clock so a reconnect resumes with the remaining time (not a fresh 60s)
+    if (game.phase === 'playing' && game.pausedTurnRemainingMs === null) {
+      game.pausedTurnRemainingMs = this.turnRemainingMs(game);
+    }
     this.clearTurnTimer(game.id);
 
     const timerKey = `${game.id}:${slot}`;
@@ -408,7 +418,7 @@ export class GameManager {
       const g = this.games.get(game.id);
       if (!g || g.phase === 'gameover') return;
       if (!g[slot].connected) {
-        this.endGame(g, winner, 'disconnect');
+        // Socket layer ends + settles the game (calling endGame here first made the callback bail out)
         this.onDisconnectTimeout?.(game.id, winner, slot);
       }
     }, this.RECONNECT_GRACE_MS);
@@ -417,7 +427,7 @@ export class GameManager {
     return { gameId: game.id, slot, graceStarted: true, immediateResult: null };
   }
 
-  handleReconnect(socketId: string, gameId: string, address: string): {
+  handleReconnect(socketId: string, gameId: string, address: string, rejoinToken: string): {
     success: boolean; game?: GameState; slot?: PlayerSlot; error?: string;
   } {
     const game = this.games.get(gameId);
@@ -429,16 +439,31 @@ export class GameManager {
     else if (game.player2.address === address) slot = 'player2';
     if (!slot) return { success: false, error: 'Not in this game' };
 
+    // Address alone is public (the opponent knows it) — require the per-slot secret
+    const expected = Buffer.from(game[slot].rejoinToken, 'utf8');
+    const given = Buffer.from(typeof rejoinToken === 'string' ? rejoinToken : '', 'utf8');
+    if (expected.length !== given.length || !timingSafeEqual(expected, given)) {
+      return { success: false, error: 'Invalid rejoin token' };
+    }
+
     this.clearDisconnectTimer(gameId, slot);
+
+    const oldSocketId = game[slot].socketId;
+    if (oldSocketId !== socketId && this.playerToGame.get(oldSocketId) === gameId) {
+      this.playerToGame.delete(oldSocketId);
+    }
 
     game[slot].connected = true;
     game[slot].disconnectedAt = null;
     game[slot].socketId = socketId;
     this.playerToGame.set(socketId, gameId);
 
-    if (game.phase === 'playing') {
-      game.turnStartedAt = Date.now();
-      this.startTurnTimer(game);
+    // Resume the frozen turn clock with the time that was left, not a fresh turn
+    if (game.phase === 'playing' && game.pausedTurnRemainingMs !== null) {
+      const remaining = Math.max(1_000, game.pausedTurnRemainingMs);
+      game.pausedTurnRemainingMs = null;
+      game.turnStartedAt = Date.now() - (game.turnTimeoutMs - remaining);
+      this.startTurnTimer(game, remaining);
     }
 
     return { success: true, game, slot };
@@ -454,7 +479,7 @@ export class GameManager {
   // TURN TIMER
   // ==========================================================================
 
-  private startTurnTimer(game: GameState): void {
+  private startTurnTimer(game: GameState, ms: number = game.turnTimeoutMs): void {
     this.clearTurnTimer(game.id);
     const timer = setTimeout(() => {
       if (game.phase !== 'playing') return;
@@ -462,7 +487,7 @@ export class GameManager {
       const winner = this.opponentSlot(loser);
       this.endGame(game, winner, 'timeout');
       this.onTurnTimeout?.(game.id, winner, loser);
-    }, game.turnTimeoutMs);
+    }, ms);
     this.turnTimers.set(game.id, timer);
   }
 

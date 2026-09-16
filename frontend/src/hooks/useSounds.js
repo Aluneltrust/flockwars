@@ -6,6 +6,8 @@
 // ============================================================================
 
 import { useEffect, useCallback, useState } from 'react';
+// Second sound singleton used by useMultiplayer for voice lines — keep its mute flag in sync
+import { soundManager as voiceManager } from '../services/SoundManager';
 
 // ============================================================================
 // MP3 FILE COUNTS - Update these as you add more audio files
@@ -444,7 +446,9 @@ class SoundManager {
 
   toggleMute() {
     this.muted = !this.muted;
+    voiceManager.muted = this.muted;
     if (this.muted) {
+      voiceManager.stopEndSong();
       this.stopMusic();
       this.speechSynthesis?.cancel();
       if (this.currentVoiceAudio) {

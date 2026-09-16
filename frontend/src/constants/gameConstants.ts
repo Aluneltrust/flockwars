@@ -174,8 +174,15 @@ export const checkOverlap = (
   });
 };
 
-export const autoPlaceHerds = (): Record<string, number> => {
+export const autoPlaceHerds = (): Record<string, number> => autoPlaceHerdsWithMap().arena;
+
+/**
+ * Random placement. Herds are placed largest-first, so the caller cannot infer
+ * herd membership from insertion order — the map is returned explicitly.
+ */
+export const autoPlaceHerdsWithMap = (): { arena: Record<string, number>; herdCellMap: Record<string, number> } => {
   const arena: Record<string, number> = {};
+  const herdCellMap: Record<string, number> = {};
   const herdsToPlace = [...HERD_SHAPES].reverse();
 
   for (const herd of herdsToPlace) {
@@ -195,8 +202,10 @@ export const autoPlaceHerds = (): Record<string, number> => {
       }
 
       if (success) {
+        const herdIndex = HERD_SHAPES.indexOf(herd);
         for (const [r, c] of herdCells) {
           arena[`${r}-${c}`] = CELL_SHEEP;
+          herdCellMap[`${r}-${c}`] = herdIndex;
         }
         placed = true;
         break;
@@ -206,5 +215,5 @@ export const autoPlaceHerds = (): Record<string, number> => {
     if (!placed) console.warn(`Could not place ${herd.name}!`);
   }
 
-  return arena;
+  return { arena, herdCellMap };
 };

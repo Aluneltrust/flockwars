@@ -10,7 +10,7 @@ import {
   CELL_HIT,
   CELL_MISS,
   createEmptyArena,
-  autoPlaceHerds,
+  autoPlaceHerdsWithMap,
   HERD_SHAPES,
   getValidPlacementCells,
 } from '../constants';
@@ -56,7 +56,7 @@ export function useGameState(
   // ==========================================================================
 
   const handlePlayerCellClick = useCallback((row: number, col: number) => {
-    if (gamePhase !== 'setup') return;
+    if (gamePhase !== 'placement') return;
 
     const key = `${row}-${col}`;
     const current = playerArena[key] || CELL_EMPTY;
@@ -207,7 +207,7 @@ export function useGameState(
   }, [gamePhase, playerArena, herdCellMap, placedHerds, currentHerdIndex, currentHerdCells, setMessage]);
 
   const autoPlaceSheep = useCallback(() => {
-    const newArena = autoPlaceHerds();
+    const { arena: newArena, herdCellMap: newMap } = autoPlaceHerdsWithMap();
     const sheepCount = Object.values(newArena).filter(v => v === CELL_SHEEP).length;
 
     setPlayerArena(newArena);
@@ -215,15 +215,6 @@ export function useGameState(
     setPlacedHerds([true, true, true, true]);
     setCurrentHerdIndex(0);
     setCurrentHerdCells([]);
-    const newMap: Record<string, number> = {};
-    Object.keys(newArena).forEach((key, i) => {
-      if (newArena[key] === CELL_SHEEP) {
-        if (i < 1) newMap[key] = 0;
-        else if (i < 3) newMap[key] = 1;
-        else if (i < 6) newMap[key] = 2;
-        else newMap[key] = 3;
-      }
-    });
     setHerdCellMap(newMap);
   }, []);
 

@@ -62,12 +62,23 @@ class PriceService {
 // BALANCE & UTXO HELPERS
 // ============================================================================
 
+// Short-TTL cache: /api/balance is public and unthrottled, so repeated calls for the
+// same address must not each hit WhatsOnChain (that quota also serves settlement).
+const balanceCache = new Map<string, { value: number; ts: number }>();
+const BALANCE_CACHE_MS = 10_000;
+const BALANCE_CACHE_MAX = 1_000;
+
 export async function fetchBalance(address: string): Promise<number> {
+  const cached = balanceCache.get(address);
+  if (cached && Date.now() - cached.ts < BALANCE_CACHE_MS) return cached.value;
   try {
     const res = await fetch(`${WOC}/address/${address}/balance`);
     if (!res.ok) return 0;
     const data = await res.json() as any;
-    return (data.confirmed || 0) + (data.unconfirmed || 0);
+    const value = (data.confirmed || 0) + (data.unconfirmed || 0);
+    if (balanceCache.size >= BALANCE_CACHE_MAX) balanceCache.clear();
+    balanceCache.set(address, { value, ts: Date.now() });
+    return value;
   } catch { return 0; }
 }
 
@@ -201,7 +212,7 @@ export interface LocalVerifyResult {
  * @param expectedTo - The address that must receive payment
  * @param expectedMin - Minimum satoshis that must be sent to that address
  * @param gameId     - Game ID for UTXO claim tracking
- * @param payerAddress - Expected payer address (must be in inputs)
+ * @param payerAddress - Payer address for logging only (NOT verified against inputs)
  */
 export async function verifyAndBroadcastTx(
   rawTxHex: string,
@@ -366,6 +377,14 @@ async function broadcastRawTx(rawTxHex: string): Promise<{ success: boolean; txi
       const txid = text.replace(/"/g, '').trim();
       return { success: true, txid };
     }
+    // The client wallet broadcasts the bond tx itself before handing us the hex, so
+    // "already known / already in mempool" means the funds are on their way — success.
+    if (/already|known|exist|mempool/i.test(text)) {
+      try {
+        const localTxid = Transaction.fromHex(rawTxHex).id('hex') as string;
+        return { success: true, txid: localTxid };
+      } catch { /* fall through to failure */ }
+    }
     return { success: false, error: text || 'WoC broadcast failed' };
   } catch (wocErr: any) {
     return { success: false, error: `WoC: ${wocErr.message}` };
@@ -447,6 +466,7 @@ class EscrowManager {
     winnerSlot: 'player1' | 'player2';
     platformCutPct: number;
     maxSheep: number;
+    refundOnly?: boolean; // funding-phase cancel: return the escrow to the funder, no platform cut
   }): Promise<{
     success: boolean;
     txid?: string;
@@ -467,7 +487,7 @@ class EscrowManager {
     const {
       gameId, p1Address, p2Address,
       hitSats, p1HitsReceived, p2HitsReceived,
-      forfeited, winnerSlot, platformCutPct, maxSheep,
+      forfeited, winnerSlot, platformCutPct, maxSheep, refundOnly,
     } = args;
     const cutFrac = Math.max(0, Math.min(1, platformCutPct / 100));
 
@@ -497,8 +517,9 @@ class EscrowManager {
       let platformCut = 0;
 
       if (forfeited) {
-        // Winner takes all minus platform cut
-        platformCut = Math.floor(distributable * cutFrac);
+        // Winner takes all minus platform cut. A funding-phase cancel (refundOnly)
+        // only ever holds the honest player's own bond — no cut is taken from it.
+        platformCut = refundOnly ? 0 : Math.floor(distributable * cutFrac);
         const winnerPayout = distributable - platformCut;
         if (winnerSlot === 'player1') p1Payout = winnerPayout;
         else p2Payout = winnerPayout;

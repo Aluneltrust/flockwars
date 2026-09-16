@@ -32,8 +32,8 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
   // ============================================================================
   
   // Wallet state — initialized from props (already unlocked by game component)
-  const [privateKey, setPrivateKey] = useState<PrivateKey | null>(walletPrivateKey);
-  const [walletAddress, setWalletAddress] = useState(propAddress);
+  const [privateKey] = useState<PrivateKey | null>(walletPrivateKey);
+  const [walletAddress] = useState(propAddress);
   const [balance, setBalance] = useState(0);
   
   // UI state
@@ -66,18 +66,14 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
   }, []);
 
   const loadWallet = async () => {
-    const savedWif = localStorage.getItem('herdswacker_wif');
-    if (savedWif) {
-      try {
-        const pk = PrivateKey.fromWif(savedWif);
-        setPrivateKey(pk);
-        const address = pk.toPublicKey().toAddress(BSV_NETWORK === 'main' ? 'mainnet' : 'testnet');
-        setWalletAddress(address);
-        await refreshBalance(address);
-        fetchTransactionHistory(address);
-      } catch (e) {
-        showMessage('Failed to load wallet', 'error');
-      }
+    // The key arrives via props, already unlocked with the PIN. The old plaintext
+    // 'herdswacker_wif' localStorage entry is a legacy leak and is no longer read.
+    if (!propAddress) return;
+    try {
+      await refreshBalance(propAddress);
+      fetchTransactionHistory(propAddress);
+    } catch (e) {
+      showMessage('Failed to load wallet', 'error');
     }
   };
 

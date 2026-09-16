@@ -9,26 +9,32 @@ let requestId = 0;
 
 // Allowed parent origins — add deployed AlunelGames URL when ready
 const ALLOWED_PARENT_ORIGINS = new Set([
-  'http://localhost:5180',
+  ...(import.meta.env.DEV ? ['http://localhost:5180'] : []),
   'https://alunelgames.com',
   'https://www.alunelgames.com',
 ]);
 
-function getParentOrigin(): string {
+/**
+ * Resolve the embedding page's origin and return it only if it is on the
+ * allow-list. Never returns '*': a hostile framer must not receive wallet
+ * requests (escrow address, bond amount) just by hiding the referrer.
+ */
+function getParentOrigin(): string | null {
+  let origin = '';
   try {
     // In same-origin localhost dev, we can read the parent origin directly
     if (window.parent !== window && window.parent.location.origin) {
-      return window.parent.location.origin;
+      origin = window.parent.location.origin;
     }
   } catch {
     // Cross-origin — can't read parent location, fall back to referrer
   }
-  if (document.referrer) {
+  if (!origin && document.referrer) {
     try {
-      return new URL(document.referrer).origin;
+      origin = new URL(document.referrer).origin;
     } catch { /* invalid referrer */ }
   }
-  return '*';
+  return ALLOWED_PARENT_ORIGINS.has(origin) ? origin : null;
 }
 
 interface WalletResponse {
@@ -45,8 +51,9 @@ function sendRequest(action: string, payload?: Record<string, unknown>): Promise
     let settled = false;
 
     const handler = (event: MessageEvent) => {
-      // Validate origin
+      // Validate origin and sender — only the direct parent frame may answer
       if (!ALLOWED_PARENT_ORIGINS.has(event.origin)) return;
+      if (event.source !== window.parent) return;
 
       const data = event.data as WalletResponse;
       if (data?.type !== 'WALLET_RESPONSE' || data.id !== id) return;
@@ -70,6 +77,13 @@ function sendRequest(action: string, payload?: Record<string, unknown>): Promise
     }, 60000);
 
     const targetOrigin = getParentOrigin();
+    if (!targetOrigin) {
+      settled = true;
+      window.removeEventListener('message', handler);
+      clearTimeout(timeoutId);
+      reject(new Error('Untrusted parent origin — wallet bridge refused'));
+      return;
+    }
     window.parent.postMessage({ type: 'WALLET_REQUEST', id, action, payload }, targetOrigin);
   });
 }

@@ -10,7 +10,7 @@ import {
   Swords, Wind, Flame, Lock, Coins,
   ShieldCheck, BookOpen, RefreshCw,
   Eraser, Shuffle, Check, Eye, ArrowRight,
-  CircleDollarSign, Sparkles,
+  CircleDollarSign, Sparkles, Volume2, VolumeX,
 } from 'lucide-react';
 
 import BattleBackground from './BattleBackground';
@@ -140,6 +140,7 @@ export default function HerdswackerGame() {
 
 
   const [musicVolume, setMusicVolume] = useState(0.15);
+  const [gameOverPot, setGameOverPot] = useState<number | null>(null);
   
   // ============================================================================
   // MULTIPLAYER CALLBACKS
@@ -213,8 +214,9 @@ export default function HerdswackerGame() {
     onTurnChange: () => {},
     onTurnCountdown: () => { /* overlay reads turnSecondsLeft from hook */ },
 
-    onGameOver: ({ winner: winnerRole, yourPayout, settleTxid, forfeited }) => {
+    onGameOver: ({ winner: winnerRole, yourPayout, settleTxid, forfeited, breakdown }) => {
       stopMusic();
+      setGameOverPot(breakdown?.available ?? null);
       const playerWon = winnerRole === multiplayer.myRoleRef.current;
       if (playerWon && yourPayout > 0) {
         gameState.addTransaction(yourPayout, `Winner payout (${yourPayout} sats)`, settleTxid || 'pending');
@@ -276,13 +278,16 @@ export default function HerdswackerGame() {
       if (!multiplayer.isConnected) {
         multiplayer.connect();
       }
-      // Join lobby once socket is connected and we have credentials
+      // Join lobby once socket is connected and we have credentials.
+      // Debounced: this effect re-runs on every keystroke of the username field,
+      // and join_lobby is rate-limited to 2 per 10s on the server.
+      let joinTimer: ReturnType<typeof setTimeout> | null = null;
       if (multiplayer.isConnected && walletAddress && username) {
         multiplayer.setAddress(walletAddress);
-        lobby.joinLobby(walletAddress, username);
+        joinTimer = setTimeout(() => lobby.joinLobby(walletAddress, username), 600);
       }
       const timer = setTimeout(() => playLobbyMusic(), 2000);
-      return () => clearTimeout(timer);
+      return () => { clearTimeout(timer); if (joinTimer) clearTimeout(joinTimer); };
     }
   }, [multiplayer.gamePhase, multiplayer.isConnected, walletAddress, username]);
 
@@ -642,13 +647,15 @@ export default function HerdswackerGame() {
         <div key={id} className={`floating-text ${type}`} style={{ left: x, top: y }}>{text}</div>
       ))}
 
+      {!(showIntro && !needsPin && !needsPinSetup && multiplayer.gamePhase === 'connect') && (
       <div className={`sound-controls ${isMuted ? 'muted' : ''}`}>
         <button className={`sound-mute-btn ${isMuted ? 'muted' : ''}`} onClick={toggleMute}>
-          {isMuted ? '🔇' : '🔊'}
+          {isMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}
         </button>
         <input
           type="range"
           className="sound-volume-slider"
+          style={{ '--vol': `${(musicVolume / 0.4) * 100}%` } as React.CSSProperties}
           min="0"
           max="0.4"
           step="0.01"
@@ -660,6 +667,7 @@ export default function HerdswackerGame() {
           }}
         />
       </div>
+      )}
 
       {/* PIN Unlock */}
       {needsPin && (
@@ -926,7 +934,7 @@ export default function HerdswackerGame() {
         <GameOverModal
           winner={multiplayer.winner}
           message={multiplayer.message}
-          gamePot={multiplayer.bondSats * 2}
+          gamePot={gameOverPot ?? multiplayer.bondSats * 2}
           myMisses={multiplayer.myMisses}
           opponentMisses={multiplayer.opponentMisses}
           missSats={0}

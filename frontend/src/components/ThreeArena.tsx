@@ -38,7 +38,7 @@ interface ThreeArenaProps {
   arenaData: Record<string, number>;     // "row-col" -> CELL_EMPTY | CELL_SHEEP
   shots: Record<string, number>;          // "row-col" -> CELL_HIT | CELL_MISS
   validCells: Set<string>;                // valid placement cells during setup
-  gamePhase: string;                      // 'setup' | 'playing' | 'gameover'
+  gamePhase: string;                      // 'placement' | 'playing' | 'gameover'
   currentHerdCells: [number, number][];    // cells of current herd being placed
   onCellClick: (row: number, col: number, event?: MouseEvent) => void;
   overlayText?: string;
@@ -469,6 +469,17 @@ function animateSheepVariant(group: THREE.Group, t: number, baseY: number) {
 // HIT MARKER — Lamb chop on the grill!
 // ============================================================================
 
+/** Free the GPU buffers of an object tree. Safe on shared resources (three re-uploads on next use). */
+function disposeObject(obj: THREE.Object3D): void {
+  obj.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    if (mesh.geometry) mesh.geometry.dispose();
+    const mat = mesh.material as THREE.Material | THREE.Material[] | undefined;
+    if (Array.isArray(mat)) mat.forEach(m => m.dispose());
+    else if (mat) mat.dispose();
+  });
+}
+
 function createHitMarker(): THREE.Group {
   const group = new THREE.Group();
 
@@ -879,7 +890,9 @@ export default function ThreeArena({
     return () => {
       resizeObserver.disconnect();
       cancelAnimationFrame(frameRef.current);
+      disposeObject(scene);
       renderer.dispose();
+      renderer.forceContextLoss(); // browsers cap live WebGL contexts (~16); release ours now
       if (container.contains(renderer.domElement)) {
         container.removeChild(renderer.domElement);
       }
@@ -899,8 +912,9 @@ export default function ThreeArena({
     const prevMarkers = markerGroupsRef.current;
 
     // Remove old markers
-    prevMarkers.forEach((marker, key) => {
+    prevMarkers.forEach((marker) => {
       gridGroup.remove(marker);
+      disposeObject(marker); // markers are rebuilt every update; without this the buffers leak
     });
     prevMarkers.clear();
 
@@ -925,8 +939,8 @@ export default function ThreeArena({
     cellMeshesRef.current.forEach((mesh, key) => {
       const cell = arenaData[key] ?? CELL_EMPTY;
       const shot = shots[key];
-      const isValid = isPlayerArena && gamePhase === 'setup' && validCells.has(key) && cell !== CELL_SHEEP;
-      const isDisabled = isPlayerArena && gamePhase === 'setup' && !validCells.has(key) && cell !== CELL_SHEEP;
+      const isValid = isPlayerArena && gamePhase === 'placement' && validCells.has(key) && cell !== CELL_SHEEP;
+      const isDisabled = isPlayerArena && gamePhase === 'placement' && !validCells.has(key) && cell !== CELL_SHEEP;
       const isHerdPreview = currentHerdCells.some(([r, c]) => `${r}-${c}` === key);
 
       const mat = mesh.material as THREE.MeshStandardMaterial;
