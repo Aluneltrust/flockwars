@@ -278,10 +278,14 @@ export async function verifyAndBroadcastTx(
       srcTxid = input.sourceTXID;
       srcVout = input.sourceOutputIndex;
     } else {
+      // Release claims already made for earlier inputs of this TX
+      for (const op of inputOutpoints) spentTracker.release(op.txid, op.vout);
       return { verified: false, txid, amount: 0, error: 'TX input missing source reference' };
     }
 
     if (!spentTracker.claim(srcTxid, srcVout, gameId)) {
+      // Release claims already made for earlier inputs of this TX
+      for (const op of inputOutpoints) spentTracker.release(op.txid, op.vout);
       return {
         verified: false, txid, amount: 0,
         error: `UTXO ${srcTxid.slice(0, 12)}:${srcVout} already claimed by another game`,

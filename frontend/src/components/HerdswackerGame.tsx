@@ -10,7 +10,7 @@ import {
   Swords, Wind, Flame, Lock, Coins,
   ShieldCheck, BookOpen, RefreshCw,
   Eraser, Shuffle, Check, Eye, ArrowRight,
-  CircleDollarSign, Sparkles, Volume2, VolumeX, ExternalLink,
+  Bitcoin, Sparkles, Volume2, VolumeX, ExternalLink,
 } from 'lucide-react';
 
 import BattleBackground from './BattleBackground';
@@ -878,7 +878,7 @@ export default function HerdswackerGame() {
                 )}
 
                 <div className="panel-section">
-                  <h4><CircleDollarSign size={18} /> Game Economics</h4>
+                  <h4><Bitcoin size={18} /> Game Economics</h4>
                   <div className="economics">
                     <div><Wind size={14} className="icon-inline" /> Misses are free</div>
                     <div><Flame size={14} className="icon-inline" /> Hit: <span className="cost">{multiplayer.hitSats > 0 ? `${multiplayer.hitSats.toLocaleString()} sats` : `${currentTierDef?.hitCents}¢`} from opponent's bond</span></div>

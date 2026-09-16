@@ -104,13 +104,34 @@
   min-height: 1.5rem;
 }
 
+/* Desktop in-game: align the wallet bar and message bar with the arena column
+   (game area is 1fr + 280px side panel). */
+@media (min-width: 961px) {
+  .game-container:has(.side-panel) .wallet-bar {
+    display: grid;
+    grid-template-columns: 1fr 280px;
+  }
+  .game-container:has(.side-panel) .wallet-bar > div:empty { display: none; }
+  .game-container:has(.side-panel) .wallet-info-center { grid-column: 1; text-align: center; }
+  .game-container:has(.side-panel) .wallet-actions {
+    grid-column: 2;
+    width: 100%;
+    margin-right: 0;
+  }
+  .game-container:has(.side-panel) .wallet-actions .btn {
+    flex: 1;
+    justify-content: center;
+  }
+  .game-container:has(.side-panel) .message-bar { padding-right: 280px; }
+}
+
 /* ============================================================================
    GAME AREA — 3D arenas + side panel
    ============================================================================ */
 
 .game-area {
   display: grid;
-  grid-template-columns: 1fr 300px;
+  grid-template-columns: 1fr 280px;
   gap: 0;
   padding: 0.5rem 0;
   align-items: stretch;
@@ -439,7 +460,11 @@
 
 .economics > div {
   display: flex;
-  justify-content: space-between;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  text-align: center;
   padding: 0.5rem 0;
   border-bottom: 1px solid rgba(148, 163, 184, 0.1);
 }

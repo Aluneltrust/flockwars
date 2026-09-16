@@ -24,6 +24,22 @@
   border-color: rgba(148, 163, 184, 0.25);
 }
 
+/* In-game on desktop: centre under the 280px side panel.
+   Gutter is 3rem (container + layout padding) until the 1400px layout cap kicks in,
+   after which the panel sits at the centred layout's edge. */
+@media (min-width: 961px) {
+  .game-container:has(.side-panel) .sound-controls {
+    right: max(calc(3rem + 140px), calc((100vw - 1400px) / 2 + 1.5rem + 140px));
+    transform: translateX(50%);
+  }
+  /* Lobby on desktop: centred at the bottom of the viewport */
+  .game-container:has(.lobby-screen) .sound-controls {
+    right: auto;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+}
+
 /* Mute button */
 .sound-mute-btn {
   width: 36px;

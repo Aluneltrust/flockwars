@@ -123,7 +123,7 @@ interface SheepVariant {
 
 const SHEEP_VARIANTS: SheepVariant[] = [
   // Index 0 = Wanderer (always first sheep placed)
-  { woolColor: 0x1a1a1a, headColor: 0x0a0a0a, earColor: 0x1a1a1a, noseColor: 0xff5566, eyeColor: 0xff0000, accessory: 'horns',       scale: 0.95, animType: 'headbang', name: 'Dark Sheep' },
+  { woolColor: 0x3a3a3a, headColor: 0x2a2a2a, earColor: 0x3a3a3a, noseColor: 0xff5566, eyeColor: 0xff0000, accessory: 'horns',       scale: 0.95, animType: 'headbang', name: 'Dark Sheep' },
   // Index 1-2 = Pair
   { woolColor: 0xf5f0e0, headColor: 0x2a2a2a, earColor: 0x3a3a3a, noseColor: 0xff8899, eyeColor: 0x111111, accessory: 'crown',      scale: 0.9, animType: 'backflip',  name: 'King Baa' },
   { woolColor: 0xffb6d9, headColor: 0x4a2a3a, earColor: 0x5a3a4a, noseColor: 0xff99bb, eyeColor: 0x111111, accessory: 'flower',      scale: 0.85, animType: 'dance',    name: 'Pinky' },
@@ -658,8 +658,8 @@ export default function ThreeArena({
   // Camera orbit state
   const isDraggingRef = useRef(false);
   const prevMouseRef = useRef({ x: 0, y: 0 });
-  const sphericalRef = useRef({ theta: 0, phi: Math.PI / 4, radius: 32 });
-  const targetSphericalRef = useRef({ theta: 0, phi: Math.PI / 4, radius: 32 });
+  const sphericalRef = useRef({ theta: 0, phi: Math.PI / 4, radius: 21 });
+  const targetSphericalRef = useRef({ theta: 0, phi: Math.PI / 4, radius: 21 });
 
   // ============================================================================
   // INIT SCENE
@@ -1152,11 +1152,11 @@ export default function ThreeArena({
   // ============================================================================
 
   const resetCameraView = useCallback(() => {
-    targetSphericalRef.current = { theta: 0, phi: Math.PI / 4, radius: 32 };
+    targetSphericalRef.current = { theta: 0, phi: Math.PI / 4, radius: 21 };
   }, []);
 
   const topDownView = useCallback(() => {
-    targetSphericalRef.current = { theta: 0, phi: 0.05, radius: 24 };
+    targetSphericalRef.current = { theta: 0, phi: 0.05, radius: 18 };
   }, []);
 
   // ============================================================================
