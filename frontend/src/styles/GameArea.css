@@ -124,8 +124,9 @@
   }
   .game-container:has(.side-panel) .message-bar { padding-right: 280px; }
 
-  /* Both arenas fit one screen: half the viewport minus the bars, within sane bounds */
-  .game-area > .arena-3d { height: clamp(300px, calc(50vh - 130px), 440px); }
+  /* Both arenas share the viewport: half the window minus the bars, no cap so the
+     layout follows a window resize; a floor keeps a very short window usable */
+  .game-area > .arena-3d { height: max(260px, calc(50vh - 115px)); min-height: 0; }
 }
 
 /* ============================================================================
