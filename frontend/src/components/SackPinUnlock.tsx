@@ -41,8 +41,28 @@ export function SackPinUnlock({ addressHint, pinInput, setPinInput, pinError, on
   }, [pinError, setPinInput]);
 
   const handleDigit = useCallback((index: number, value: string) => {
-    if (!/^\d?$/.test(value)) return;
-    
+    if (!/^\d*$/.test(value)) return;
+
+    // Browser autofill or paste can deliver several digits into one box —
+    // spread them across the slots starting at this index.
+    if (value.length > 1) {
+      const newPin = [...pin];
+      const newDrops = [...coinDrops];
+      let last = index;
+      for (let k = 0; k < value.length && index + k < 4; k++) {
+        newPin[index + k] = value[k];
+        newDrops[index + k] = true;
+        last = index + k;
+      }
+      setPin(newPin);
+      setPinInput(newPin.join(""));
+      setCoinDrops(newDrops);
+      const next = Math.min(last + 1, 3);
+      setActiveIndex(next);
+      setTimeout(() => inputRefs.current[next]?.focus(), 50);
+      return;
+    }
+
     const newPin = [...pin];
     newPin[index] = value;
     setPin(newPin);
@@ -327,7 +347,7 @@ export function SackPinUnlock({ addressHint, pinInput, setPinInput, pinError, on
                       ref={el => { inputRefs.current[i] = el; }}
                       type="password"
                       inputMode="numeric"
-                      maxLength={1}
+                      maxLength={4}
                       value={pin[i]}
                       onChange={e => handleDigit(i, e.target.value.replace(/\D/g, ""))}
                       onKeyDown={e => handleKeyDown(i, e)}
