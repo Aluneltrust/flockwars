@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { ShieldPlus } from "lucide-react";
 
 const SACK_COLOR = "#8B6914";
 const SACK_DARK = "#6B4F0E";
@@ -231,11 +232,7 @@ export function SackPinUnlock({ addressHint, pinInput, setPinInput, pinError, on
             
             {/* Shield icon */}
             <div style={{ marginBottom: 10 }}>
-              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke={COIN_GOLD} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ filter: `drop-shadow(0 2px 8px ${COIN_GOLD}40)` }}>
-                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-                <line x1="12" y1="8" x2="12" y2="14"/>
-                <line x1="9" y1="11" x2="15" y2="11"/>
-              </svg>
+              <ShieldPlus size={44} strokeWidth={1.5} color={COIN_GOLD} style={{ filter: `drop-shadow(0 2px 8px ${COIN_GOLD}40)` }} />
             </div>
 
             {/* Title */}

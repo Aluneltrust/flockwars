@@ -5,9 +5,8 @@
 import React, { useState, useEffect } from 'react';
 import {
   Hexagon, Coins, Trophy, Swords, Shield, Lock,
-  Landmark, ChevronRight, Zap, Target, Wind, Flame,
+  Landmark, ChevronRight, Zap, Target, Wind, Flame, ShieldPlus,
 } from 'lucide-react';
-import { GameLogo } from './GameIcons';
 
 interface IntroPageProps {
   onGetStarted: () => void;
@@ -37,7 +36,7 @@ export default function IntroPage({ onGetStarted }: IntroPageProps) {
         {/* Hero */}
         <div className="intro-hero">
           <div className="intro-logo">
-            <GameLogo size={72} className="intro-logo-icon" />
+            <ShieldPlus size={72} className="intro-logo-icon" />
           </div>
           <h1 className="intro-title">
             Flock Wars<span className="intro-tm">™</span>

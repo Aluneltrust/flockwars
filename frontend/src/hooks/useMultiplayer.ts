@@ -380,7 +380,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     // ====================================================================
     // SETTLING & GAME OVER
     // ====================================================================
-    socket.on('settling', (data) => setMessage(data.message || '💰 Settling accounts...'));
+    socket.on('settling', (data) => setMessage(data.message || 'Settling accounts...'));
 
     socket.on('game_over', (data) => {
       const playerWon = data.winner === myRoleRef.current;

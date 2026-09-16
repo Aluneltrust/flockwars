@@ -10,7 +10,7 @@ import {
   Swords, Wind, Flame, Lock, Coins,
   ShieldCheck, BookOpen, RefreshCw,
   Eraser, Shuffle, Check, Eye, ArrowRight,
-  CircleDollarSign, Sparkles, Volume2, VolumeX,
+  CircleDollarSign, Sparkles, Volume2, VolumeX, ExternalLink,
 } from 'lucide-react';
 
 import BattleBackground from './BattleBackground';
@@ -851,7 +851,7 @@ export default function HerdswackerGame() {
                                 index === gameState.currentHerdIndex && !gameState.placedHerds[index] ? 'current' : ''
                               }`}
                             >
-                              <span className="herd-icon">{herd.icon}</span>
+                              <span className="herd-icon"><herd.icon size={14} /></span>
                               <span className="herd-name">{herd.name}</span>
                               <span className="herd-size">({cellsPlaced}/{herd.size})</span>
                               {gameState.placedHerds[index] && <span className="herd-check"><Check size={14} /></span>}
@@ -916,7 +916,7 @@ export default function HerdswackerGame() {
                           </span>
                           <span className="tx-desc">{tx.description}</span>
                           {tx.txid && tx.txid !== 'dust_skip' && (
-                            <a className="tx-link" href={`https://whatsonchain.com/tx/${tx.txid}`} target="_blank" rel="noopener noreferrer">↗</a>
+                            <a className="tx-link" href={`https://whatsonchain.com/tx/${tx.txid}`} target="_blank" rel="noopener noreferrer"><ExternalLink size={12} /></a>
                           )}
                         </div>
                       ))}

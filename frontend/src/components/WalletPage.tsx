@@ -4,6 +4,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { PrivateKey } from '@bsv/sdk';
+import { Wallet, RefreshCw, Copy, KeyRound, TriangleAlert, Send, Inbox, ExternalLink, Circle } from 'lucide-react';
 
 // Constants & Services
 import { BSV_NETWORK } from '../constants';
@@ -203,7 +204,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
       const result = await bsvWalletService.sendPayment(sendAddress, amountSats, 'Herdswacker wallet transfer');
 
       if (result.success) {
-        showMessage(`✅ Sent! TX: ${result.txid?.substring(0, 16)}...`, 'success');
+        showMessage(`Sent! TX: ${result.txid?.substring(0, 16)}...`, 'success');
         setSendAddress('');
         setSendAmount('');
         
@@ -213,10 +214,10 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
           fetchTransactionHistory(walletAddress);
         }, 2000);
       } else {
-        showMessage(`❌ Failed: ${result.error}`, 'error');
+        showMessage(`Failed: ${result.error}`, 'error');
       }
     } catch (error: any) {
-      showMessage(`❌ Error: ${error.message}`, 'error');
+      showMessage(`Error: ${error.message}`, 'error');
     }
 
     setIsLoading(false);
@@ -238,7 +239,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
 
   const copyToClipboard = (text: string) => {
     navigator.clipboard.writeText(text);
-    showMessage('📋 Copied to clipboard!', 'success');
+    showMessage('Copied to clipboard!', 'success');
   };
 
   const formatSats = (sats: number): string => {
@@ -264,7 +265,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
     if (privateKey) {
       const wif = privateKey.toWif();
       copyToClipboard(wif);
-      showMessage('🔑 Private key (WIF) copied! Keep it safe!', 'success');
+      showMessage('Private key (WIF) copied! Keep it safe!', 'success');
     }
   };
 
@@ -300,7 +301,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
           <button className="back-button" onClick={onBack}>
              Back to Game
           </button>
-          <h1>💰 Wallet</h1>
+          <h1><Wallet size={24} className="icon-inline" /> Wallet</h1>
         </div>
 
         {/* Balance Card */}
@@ -316,7 +317,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
             onClick={() => refreshBalance()}
             disabled={isLoading}
           >
-            {isLoading ? '⏳' : '↻'} Refresh
+            <RefreshCw size={14} className={isLoading ? 'spin' : ''} /> Refresh
           </button>
         </div>
 
@@ -362,7 +363,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
                   title="Click to copy"
                 >
                   <span className="address-text">{walletAddress}</span>
-                  <span className="copy-icon">📋</span>
+                  <span className="copy-icon"><Copy size={14} /></span>
                 </div>
                 <p className="address-hint">Click address to copy • Send BSV here to fund your game wallet</p>
               </div>
@@ -386,7 +387,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
               </div>
 
               <div className="backup-section">
-                <div className="backup-title">🔐 Backup Your Wallet</div>
+                <div className="backup-title"><KeyRound size={16} className="icon-inline" /> Backup Your Wallet</div>
                 <button 
                   className="btn btn-warning"
                   onClick={exportPrivateKey}
@@ -394,7 +395,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
                    Export Private Key (WIF)
                 </button>
                 <p className="backup-warning">
-                  ⚠️ Never share your private key! Store it safely to recover your wallet.
+                  <TriangleAlert size={14} className="icon-inline" /> Never share your private key! Store it safely to recover your wallet.
                 </p>
               </div>
             </div>
@@ -458,12 +459,12 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
                 onClick={sendTransaction}
                 disabled={isLoading || !sendAddress || !sendAmount || parseInt(sendAmount) < 546}
               >
-                {isLoading ? '⏳ Sending...' : '📤 Send BSV'}
+                {isLoading ? <><RefreshCw size={14} className="spin" /> Sending...</> : <><Send size={14} /> Send BSV</>}
               </button>
 
               {parseInt(sendAmount) > balance - 50 && (
                 <div className="insufficient-warning">
-                  ⚠️ Insufficient balance
+                  <TriangleAlert size={14} className="icon-inline" /> Insufficient balance
                 </div>
               )}
             </div>
@@ -474,7 +475,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
             <div className="history-tab">
               {transactions.length === 0 ? (
                 <div className="no-history">
-                  <div className="no-history-icon">📭</div>
+                  <div className="no-history-icon"><Inbox size={32} /></div>
                   <div>No transactions yet</div>
                   <div className="no-history-hint">Fund your wallet to get started!</div>
                 </div>
@@ -494,7 +495,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
                         onClick={() => window.open(getExplorerUrl(tx.txid), '_blank')}
                         title="View on explorer"
                       >
-                        🔗
+                        <ExternalLink size={14} />
                       </div>
                     </div>
                   ))}
@@ -506,7 +507,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
                 onClick={() => fetchTransactionHistory(walletAddress)}
                 disabled={isLoading}
               >
-                {isLoading ? '⏳' : '↻'} Refresh History
+                <RefreshCw size={14} className={isLoading ? 'spin' : ''} /> Refresh History
               </button>
             </div>
           )}
@@ -515,7 +516,7 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
         {/* Footer Info */}
         <div className="wallet-footer">
           <div className="network-badge">
-            {BSV_NETWORK === 'main' ? '🟢 Mainnet' : '🟡 Testnet'}
+            <Circle size={10} fill={BSV_NETWORK === 'main' ? '#4ade80' : '#facc15'} color={BSV_NETWORK === 'main' ? '#4ade80' : '#facc15'} className="icon-inline" /> {BSV_NETWORK === 'main' ? 'Mainnet' : 'Testnet'}
           </div>
           <div className="price-info">
             BSV: ${bsvPrice.toFixed(2)}

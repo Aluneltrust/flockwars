@@ -2,6 +2,8 @@
 // GAME CONSTANTS
 // ============================================================================
 
+import { Dot, Ellipsis, Triangle, Diamond, type LucideIcon } from 'lucide-react';
+
 export const MAX_SHEEP = 10;
 export const CELL_EMPTY = 0;
 export const CELL_SHEEP = 1;
@@ -65,14 +67,14 @@ export const ARENA_COLS: Record<number, number[]> = {
 export interface HerdShape {
   name: string;
   size: number;
-  icon: string;
+  icon: LucideIcon;
 }
 
 export const HERD_SHAPES: HerdShape[] = [
-  { name: 'Wanderer', size: 1, icon: '🐑' },
-  { name: 'Pair',     size: 2, icon: '🐑🐑' },
-  { name: 'Trio',     size: 3, icon: '🔺' },
-  { name: 'Quad',     size: 4, icon: '💎' },
+  { name: 'Wanderer', size: 1, icon: Dot },
+  { name: 'Pair',     size: 2, icon: Ellipsis },
+  { name: 'Trio',     size: 3, icon: Triangle },
+  { name: 'Quad',     size: 4, icon: Diamond },
 ];
 
 // ============================================================================

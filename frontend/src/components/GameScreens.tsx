@@ -7,9 +7,8 @@ import {
   Wallet, Trophy, Crosshair, Clock,
   Swords, Wind, Flame, Lock, Hexagon,
   Skull, Target, Coins, Landmark,
-  Check, Pause, RefreshCw, Eye, TriangleAlert,
+  Check, Pause, RefreshCw, Eye, TriangleAlert, ShieldPlus, Search, Sparkles,
 } from 'lucide-react';
-import { GameLogo, AlertIcon, InfoIcon } from './GameIcons';
 import { MAX_SHEEP, STAKE_TIERS, BACKEND_URL } from '../constants';
 import PlayerLobby from './PlayerLobby';
 import IntroPage from './IntroPage';
@@ -35,7 +34,7 @@ export function PinUnlockScreen({ addressHint, pinInput, setPinInput, pinError, 
   return (
     <div className="connect-screen">
       <div className="connect-card" style={{ position: 'relative', zIndex: 1 }}>
-        <div className="game-logo"><GameLogo size={56} className="icon-amber" /></div>
+        <div className="game-logo"><ShieldPlus size={56} className="icon-amber" /></div>
         <h1 className="game-title">FLOCK WARS</h1>
         <p className="game-subtitle">Enter PIN to unlock your wallet</p>
 
@@ -119,7 +118,7 @@ export function PinSetupScreen({ addressHint, pinInput, setPinInput, pinConfirm,
   return (
     <div className="connect-screen">
       <div className="connect-card" style={{ position: 'relative', zIndex: 1 }}>
-        <div className="game-logo"><GameLogo size={56} className="icon-amber" /></div>
+        <div className="game-logo"><ShieldPlus size={56} className="icon-amber" /></div>
         <h1 className="game-title">FLOCK WARS</h1>
         <p className="game-subtitle">
           {addressHint ? 'Set a PIN to protect your wallet' : 'Create a PIN for your new wallet'}
@@ -172,7 +171,7 @@ export function PinSetupScreen({ addressHint, pinInput, setPinInput, pinConfirm,
         {pinError && <div className="pin-error">{pinError}</div>}
 
         <p className="pin-hint">
-          <AlertIcon size={14} className="icon-inline icon-amber" /> Remember this PIN! You'll need it every time you open the game.
+          <TriangleAlert size={14} className="icon-inline icon-amber" /> Remember this PIN! You'll need it every time you open the game.
         </p>
 
         <div style={{
@@ -207,7 +206,7 @@ export function ConnectScreen({ isProcessing, onCreateWallet, onImportWif }: Con
   return (
     <div className="connect-screen">
       <div className="connect-card" style={{ position: 'relative', zIndex: 1 }}>
-        <div className="game-logo"><GameLogo size={56} className="icon-amber" /></div>
+        <div className="game-logo"><ShieldPlus size={56} className="icon-amber" /></div>
         <h1 className="game-title">FLOCK WARS</h1>
         <p className="game-subtitle">On-Chain Multiplayer Edition</p>
 
@@ -231,7 +230,7 @@ export function ConnectScreen({ isProcessing, onCreateWallet, onImportWif }: Con
           onClick={onCreateWallet}
           disabled={isProcessing}
         >
-          {isProcessing ? 'Creating...' : '🐑 Create Wallet & Play'}
+          {isProcessing ? 'Creating...' : <><Sparkles size={16} /> Create Wallet & Play</>}
         </button>
 
         <div className="import-section">
@@ -294,7 +293,7 @@ export function LobbyScreen(props: LobbyScreenProps) {
   return (
     <div className="lobby-screen">
       <div className="lobby-card">
-        <div className="game-logo"><GameLogo size={48} className="icon-amber" /></div>
+        <div className="game-logo"><ShieldPlus size={48} className="icon-amber" /></div>
         <h1 className="game-title">FLOCK WARS</h1>
 
         <div className="lobby-username">
@@ -365,7 +364,7 @@ export function MatchmakingScreen({ selectedTier, onCancel }: MatchmakingScreenP
   return (
     <div className="matchmaking-screen">
       <div className="matchmaking-card">
-        <div className="spinner">🔍</div>
+        <div className="spinner"><Search size={48} /></div>
         <h2>Finding Opponent...</h2>
         <p>Stake: {selectedTier}¢</p>
         <button className="btn btn-secondary" onClick={onCancel}>

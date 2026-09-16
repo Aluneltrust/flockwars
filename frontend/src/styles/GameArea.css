@@ -572,8 +572,11 @@
     padding: 0.75rem 0;
   }
 
+  .game-area > .arena-3d { height: 340px; }
+
   .game-area > .player-arena,
   .game-area > .opponent-arena,
+  .game-area > .arena-3d,
   .game-area > .panel-top,
   .game-area > .panel-bottom,
   .game-area > .panel-extra {

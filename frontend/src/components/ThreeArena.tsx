@@ -20,6 +20,7 @@
 
 import React, { useRef, useEffect, useCallback, useMemo } from 'react';
 import * as THREE from 'three';
+import { RotateCcw, ArrowDown } from 'lucide-react';
 import {
   ARENA_ROWS,
   ARENA_COLS,
@@ -1191,14 +1192,14 @@ export default function ThreeArena({
           onClick={(e) => { e.stopPropagation(); resetCameraView(); }}
           title="Reset view"
         >
-          ↺
+          <RotateCcw size={14} />
         </button>
         <button
           className="arena-view-btn"
           onClick={(e) => { e.stopPropagation(); topDownView(); }}
           title="Top-down view"
         >
-          ⬇
+          <ArrowDown size={14} />
         </button>
       </div>
 
