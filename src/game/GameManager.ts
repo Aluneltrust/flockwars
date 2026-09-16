@@ -22,6 +22,7 @@ import {
   cellKey,
 } from './constants';
 import { priceService } from '../wallet/bsvService';
+import { persistGame, forgetGame, loadSnapshots } from './persistence';
 
 // ============================================================================
 // TYPES
@@ -34,7 +35,8 @@ export type GameEndReason =
   | 'disconnect'
   | 'forfeit'
   | 'timeout'
-  | 'funding_timeout';
+  | 'funding_timeout'
+  | 'server_restart'; // restored after a restart and nobody came back: non-forfeit, bonds refunded, hits stand
 
 export interface HitLogEntry {
   shooter: PlayerSlot;
@@ -87,6 +89,7 @@ export interface GameState {
   turnStartedAt: number;
   turnTimeoutMs: number;
   pausedTurnRemainingMs: number | null; // turn clock frozen while a player is disconnected
+  settleTxid: string | null;            // set once escrow has been paid out (survives restarts)
 }
 
 export interface ShotResolution {
@@ -123,6 +126,8 @@ export class GameManager {
   private turnTimers = new Map<string, NodeJS.Timeout>();
   private fundingTimers = new Map<string, NodeJS.Timeout>();
   private disconnectTimers = new Map<string, NodeJS.Timeout>();
+  // Games restored after a restart: slots that have not reconnected since
+  private awaitingSinceRestore = new Map<string, Set<PlayerSlot>>();
 
   readonly TURN_TIMEOUT_MS = 60_000;          // 60s per turn
   readonly FUNDING_TIMEOUT_MS = 180_000;      // 3 min to fund bond
@@ -132,6 +137,13 @@ export class GameManager {
   onTurnTimeout: ((gameId: string, winner: PlayerSlot, loser: PlayerSlot) => void) | null = null;
   onFundingTimeout: ((gameId: string) => void) | null = null;
   onDisconnectTimeout: ((gameId: string, winner: PlayerSlot, loser: PlayerSlot) => void) | null = null;
+  onRestoreAbandoned: ((gameId: string) => void) | null = null;
+
+  /** Snapshot the game to the DB (fire-and-forget). */
+  private persist(game: GameState): void {
+    const remaining = game.pausedTurnRemainingMs ?? this.turnRemainingMs(game);
+    persistGame(game, remaining);
+  }
 
   // ==========================================================================
   // CREATE GAME — starts in 'funding' phase
@@ -174,12 +186,14 @@ export class GameManager {
       endReason: null, winner: null,
       turnStartedAt: 0, turnTimeoutMs: this.TURN_TIMEOUT_MS,
       pausedTurnRemainingMs: null,
+      settleTxid: null,
     };
 
     this.games.set(gameId, game);
     this.playerToGame.set(p1Sid, gameId);
     this.playerToGame.set(p2Sid, gameId);
     this.startFundingTimer(game);
+    this.persist(game);
     return game;
   }
 
@@ -217,16 +231,17 @@ export class GameManager {
       this.clearFundingTimer(game.id);
     }
 
+    this.persist(game);
     return { success: true, bothFunded, game };
   }
 
-  private startFundingTimer(game: GameState): void {
+  private startFundingTimer(game: GameState, ms: number = game.fundingTimeoutMs): void {
     this.clearFundingTimer(game.id);
     const timer = setTimeout(() => {
       const g = this.games.get(game.id);
       if (!g || g.phase !== 'funding') return;
       this.onFundingTimeout?.(g.id);
-    }, game.fundingTimeoutMs);
+    }, ms);
     this.fundingTimers.set(game.id, timer);
   }
 
@@ -268,6 +283,7 @@ export class GameManager {
       this.startTurnTimer(game);
     }
 
+    this.persist(game);
     return { success: true, bothReady };
   }
 
@@ -331,8 +347,16 @@ export class GameManager {
     } else {
       game.currentTurn = defSlot;
       game.turnStartedAt = Date.now();
-      this.startTurnTimer(game);
+      if (defender.connected) {
+        this.startTurnTimer(game);
+      } else {
+        // Defender is in their reconnect grace: hand them the turn with a frozen full clock
+        this.clearTurnTimer(game.id);
+        game.pausedTurnRemainingMs = game.turnTimeoutMs;
+      }
     }
+
+    if (!gameOver) this.persist(game); // endGame() already persisted the final state
 
     const resolution: ShotResolution = {
       position: { row, col },
@@ -360,6 +384,8 @@ export class GameManager {
     this.clearFundingTimer(game.id);
     this.clearDisconnectTimer(game.id, 'player1');
     this.clearDisconnectTimer(game.id, 'player2');
+    this.awaitingSinceRestore.delete(game.id);
+    this.persist(game);
 
     const loser = this.opponentSlot(winner);
     const forfeited =
@@ -424,6 +450,7 @@ export class GameManager {
     }, this.RECONNECT_GRACE_MS);
 
     this.disconnectTimers.set(timerKey, timer);
+    this.persist(game);
     return { gameId: game.id, slot, graceStarted: true, immediateResult: null };
   }
 
@@ -457,16 +484,91 @@ export class GameManager {
     game[slot].disconnectedAt = null;
     game[slot].socketId = socketId;
     this.playerToGame.set(socketId, gameId);
+    this.awaitingSinceRestore.get(gameId)?.delete(slot);
 
-    // Resume the frozen turn clock with the time that was left, not a fresh turn
-    if (game.phase === 'playing' && game.pausedTurnRemainingMs !== null) {
+    // Resume the frozen turn clock with the time that was left, not a fresh turn.
+    // Only once both players are present — after a restart the opponent may still be away.
+    const opp = this.opponentSlot(slot);
+    if (game.phase === 'playing' && game.pausedTurnRemainingMs !== null && game[opp].connected) {
       const remaining = Math.max(1_000, game.pausedTurnRemainingMs);
       game.pausedTurnRemainingMs = null;
       game.turnStartedAt = Date.now() - (game.turnTimeoutMs - remaining);
       this.startTurnTimer(game, remaining);
     }
 
+    this.persist(game);
     return { success: true, game, slot };
+  }
+
+  /** Record the settlement txid so a restart never re-reports the game as unsettled. */
+  markSettled(gameId: string, txid: string): void {
+    const game = this.games.get(gameId);
+    if (!game) return;
+    game.settleTxid = txid;
+    this.persist(game);
+  }
+
+  // ==========================================================================
+  // RESTORE AFTER RESTART
+  // ==========================================================================
+
+  /**
+   * Reload snapshots written by persist(). Both players of every restored game
+   * start as disconnected and get the normal reconnect grace period. If one
+   * returns and the other does not, the usual disconnect rule applies. If
+   * neither returns, onRestoreAbandoned fires so the socket layer can settle
+   * the game as a non-forfeit (bonds refunded, hits stand).
+   */
+  async restoreFromDb(): Promise<number> {
+    let snaps: { game: GameState; turnRemainingMs: number }[];
+    try { snaps = await loadSnapshots(); }
+    catch (err: any) { console.error('❌ Could not load live games:', err?.message || err); return 0; }
+
+    let restored = 0;
+    for (const { game, turnRemainingMs } of snaps) {
+      if (game.phase === 'gameover') {
+        if (!game.settleTxid) {
+          console.error(
+            `⚠️  Game ${game.id} ended (${game.endReason}) before settlement completed — ` +
+            `escrow may still hold funds; run recover-escrow for this game id`,
+          );
+        }
+        forgetGame(game.id);
+        continue;
+      }
+
+      this.games.set(game.id, game);
+
+      if (game.phase === 'funding') {
+        const elapsed = Date.now() - (game.fundingStartedAt ?? game.createdAt);
+        this.startFundingTimer(game, Math.max(10_000, game.fundingTimeoutMs - elapsed));
+      } else {
+        if (game.phase === 'playing') game.pausedTurnRemainingMs = Math.max(1_000, turnRemainingMs);
+        this.awaitingSinceRestore.set(game.id, new Set<PlayerSlot>(['player1', 'player2']));
+        this.startRestoreGraceTimer(game, 'player1');
+        this.startRestoreGraceTimer(game, 'player2');
+      }
+      restored++;
+      console.log(`♻️  Restored game ${game.id.slice(0, 8)} (${game.phase}) — waiting for players to rejoin`);
+    }
+    return restored;
+  }
+
+  private startRestoreGraceTimer(game: GameState, slot: PlayerSlot): void {
+    const key = `${game.id}:${slot}`;
+    this.clearDisconnectTimer(game.id, slot);
+    const timer = setTimeout(() => {
+      const g = this.games.get(game.id);
+      if (!g || g.phase === 'gameover' || g[slot].connected) return;
+      const other = this.opponentSlot(slot);
+      const awaiting = this.awaitingSinceRestore.get(game.id);
+      if (awaiting?.has(other) && !g[other].connected) {
+        this.onRestoreAbandoned?.(game.id);      // nobody came back
+      } else {
+        this.onDisconnectTimeout?.(game.id, other, slot); // opponent is back, this slot is not
+      }
+    }, this.RECONNECT_GRACE_MS);
+    this.disconnectTimers.set(key, timer);
   }
 
   private clearDisconnectTimer(gameId: string, slot: PlayerSlot): void {
@@ -529,7 +631,9 @@ export class GameManager {
     this.clearFundingTimer(id);
     this.clearDisconnectTimer(id, 'player1');
     this.clearDisconnectTimer(id, 'player2');
+    this.awaitingSinceRestore.delete(id);
     this.games.delete(id);
+    forgetGame(id);
   }
   getActiveCount() { return this.games.size; }
 }

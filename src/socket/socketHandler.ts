@@ -102,6 +102,17 @@ export function setupSocketHandlers(io: Server): void {
     await cancelFunding(game, 'Funding deadline expired');
   };
 
+  // Restored after a restart and neither player came back within the grace period.
+  // Not a forfeit: each side gets their unused bond back, hits already landed stand.
+  gameManager.onRestoreAbandoned = async (gameId) => {
+    const game = gameManager.getGame(gameId);
+    if (!game || game.phase === 'gameover') return;
+    stopCountdown(gameId);
+    const winnerSlot: PlayerSlot = game.player2.hits > game.player1.hits ? 'player2' : 'player1';
+    console.log(`♻️  Game ${gameId.slice(0, 8)}: nobody returned after restart — settling as non-forfeit`);
+    await handleGameEnd(game, gameManager.endGame(game, winnerSlot, 'server_restart'));
+  };
+
   gameManager.onDisconnectTimeout = async (gameId, winnerSlot, loserSlot) => {
     const game = gameManager.getGame(gameId);
     if (!game || game.phase === 'gameover') return;
@@ -725,6 +736,7 @@ export function setupSocketHandlers(io: Server): void {
       if (tx.success) {
         settleTxid = tx.txid || '';
         breakdown = tx.breakdown;
+        gameManager.markSettled(game.id, settleTxid);
         console.log(`💸 Settled ${game.id.slice(0, 8)}: p1=${tx.breakdown?.p1Payout} p2=${tx.breakdown?.p2Payout} platform=${tx.breakdown?.platformCut}`);
       } else {
         console.error(`❌ SETTLEMENT FAILED for game ${game.id} (funds still at escrow ${escrowManager.getGameAddress(game.id)}) — run recover-escrow: ${tx.error}`);
@@ -772,6 +784,7 @@ export function setupSocketHandlers(io: Server): void {
         winnerPayout, breakdown?.platformCut || 0, settleTxid,
         { hits: game.player1.hits, misses: game.player1.misses, sheepLeft: game.player1.sheepRemaining },
         { hits: game.player2.hits, misses: game.player2.misses, sheepLeft: game.player2.sheepRemaining },
+        /* countStats */ result.reason !== 'server_restart', // nobody's record moves for a restart cancel
       );
     } catch (err) { console.error('DB record failed:', err); }
 
@@ -812,6 +825,7 @@ export function setupSocketHandlers(io: Server): void {
       forfeit: `${opp} forfeited!`,
       timeout: `${opp} ran out of time!`,
       funding_timeout: `${opp} didn't fund in time.`,
+      server_restart: `Server restarted and the game was abandoned — unused bonds refunded, hits stand.`,
     };
     return m[reason] || 'You won!';
   }
@@ -828,6 +842,7 @@ export function setupSocketHandlers(io: Server): void {
     const m: Record<string, string> = {
       all_sheep_sunk: `${opp} sunk all your sheep.`,
       timeout: `Time ran out on your turn.`,
+      server_restart: `Server restarted and the game was abandoned — unused bonds refunded, hits stand.`,
     };
     return m[reason] || 'You lost!';
   }

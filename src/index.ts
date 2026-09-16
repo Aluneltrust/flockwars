@@ -14,6 +14,7 @@ import { initDatabase } from './db/database';
 import { setupSocketHandlers } from './socket/socketHandler';
 import apiRoutes from './routes/api';
 import { escrowManager, priceService } from './wallet/bsvService';
+import { gameManager } from './game/GameManager';
 
 const PORT = parseInt(process.env.PORT || '3001');
 const CORS_ORIGINS = (process.env.CORS_ORIGINS || 'http://localhost:5173').split(',').map(s => s.trim());
@@ -49,6 +50,11 @@ async function main() {
 
   // Socket handlers
   setupSocketHandlers(io);
+
+  // Bring back games that were in flight when the previous process stopped
+  // (after the handlers, so restored timers can reach their callbacks)
+  const restored = await gameManager.restoreFromDb();
+  if (restored > 0) console.log(`♻️  Restored ${restored} in-flight game(s) from the database`);
 
   // Start
   httpServer.listen(PORT, '0.0.0.0', () => {

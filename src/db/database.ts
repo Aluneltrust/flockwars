@@ -70,8 +70,36 @@ export async function initDatabase(): Promise<void> {
       fired_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS idx_shots_game ON shots(game_id);
+
+    CREATE TABLE IF NOT EXISTS live_games (
+      id          TEXT PRIMARY KEY,
+      state       JSONB NOT NULL,
+      updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
   `);
   console.log('✅ Database initialized');
+}
+
+// ============================================================================
+// LIVE GAME SNAPSHOTS — full in-flight state, so a restart does not strand
+// games (and their escrow). One row per active game, replaced on every change.
+// ============================================================================
+
+export async function saveLiveGame(id: string, state: unknown): Promise<void> {
+  await getPool().query(
+    `INSERT INTO live_games (id, state, updated_at) VALUES ($1, $2, NOW())
+     ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state, updated_at = NOW()`,
+    [id, JSON.stringify(state)]
+  );
+}
+
+export async function deleteLiveGame(id: string): Promise<void> {
+  await getPool().query(`DELETE FROM live_games WHERE id = $1`, [id]);
+}
+
+export async function loadLiveGames(): Promise<{ id: string; state: unknown; updated_at: Date }[]> {
+  const result = await getPool().query(`SELECT id, state, updated_at FROM live_games`);
+  return result.rows;
 }
 
 export async function recordShot(
@@ -131,6 +159,7 @@ export async function recordGameEnd(
   settleTxid: string,
   p1: { hits: number; misses: number; sheepLeft: number },
   p2: { hits: number; misses: number; sheepLeft: number },
+  countStats = true, // false: record the game but leave both players' win/loss counters alone
 ): Promise<void> {
   const db = getPool();
   const client = await db.connect();
@@ -146,7 +175,7 @@ export async function recordGameEnd(
     );
 
     // Get game to find loser
-    const g = (await client.query('SELECT * FROM games WHERE id=$1', [gameId])).rows[0];
+    const g = countStats ? (await client.query('SELECT * FROM games WHERE id=$1', [gameId])).rows[0] : null;
     if (g) {
       const loserAddr = winnerAddr === g.player1_address ? g.player2_address : g.player1_address;
       await client.query(

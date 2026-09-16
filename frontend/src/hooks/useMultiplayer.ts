@@ -218,7 +218,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
       transports: ['websocket', 'polling'],
       autoConnect: true,
       reconnection: true,
-      reconnectionAttempts: 10,
+      reconnectionAttempts: Infinity, // keep trying through a deploy restart (~1 min)
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
     });
@@ -463,7 +463,7 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
         callbacksRef.current.onReconnected?.(gs);
       } else {
         clearActiveGame();
-        setMessage(data.error === 'Game not found' ? '' : `Reconnect failed: ${data.error}`);
+        setMessage(data.error === 'Game not found' ? 'That game no longer exists on the server.' : `Reconnect failed: ${data.error}`);
         setGamePhase('lobby');
       }
     });
