@@ -647,7 +647,7 @@ export default function HerdswackerGame() {
         <div key={id} className={`floating-text ${type}`} style={{ left: x, top: y }}>{text}</div>
       ))}
 
-      {!(showIntro && !needsPin && !needsPinSetup && multiplayer.gamePhase === 'connect') && (
+      {!needsPin && !(showIntro && !needsPinSetup && multiplayer.gamePhase === 'connect') && (
       <div className={`sound-controls ${isMuted ? 'muted' : ''}`}>
         <button className={`sound-mute-btn ${isMuted ? 'muted' : ''}`} onClick={toggleMute}>
           {isMuted ? <VolumeX size={18} /> : <Volume2 size={18} />}

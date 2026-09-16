@@ -32,12 +32,13 @@
     right: max(calc(3rem + 140px), calc((100vw - 1400px) / 2 + 1.5rem + 140px));
     transform: translateX(50%);
   }
-  /* Lobby on desktop: centred at the bottom of the viewport */
-  .game-container:has(.lobby-screen) .sound-controls {
-    right: auto;
-    left: 50%;
-    transform: translateX(-50%);
-  }
+}
+
+/* Lobby at any width: centred at the bottom of the viewport */
+.game-container:has(.lobby-screen) .sound-controls {
+  right: auto;
+  left: 50%;
+  transform: translateX(-50%);
 }
 
 /* Mute button */
