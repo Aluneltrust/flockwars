@@ -379,7 +379,7 @@
 
   .lobby-player {
     padding: 8px 10px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 6px;
   }
 
@@ -393,7 +393,7 @@
   }
 
   .player-actions {
-    width: 100%;
+    width: auto;
     justify-content: flex-end;
   }
 

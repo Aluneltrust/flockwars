@@ -418,6 +418,13 @@
    RESPONSIVE — Small phones
    ============================================================================ */
 
+@media (max-width: 768px) {
+  .lobby-screen {
+    align-items: flex-start;
+    padding: 1rem 0.75rem 4.5rem;
+  }
+}
+
 @media (max-height: 700px) {
   .lobby-card {
     padding: 0.6rem 0.9rem;
