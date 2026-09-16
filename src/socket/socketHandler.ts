@@ -82,7 +82,7 @@ export function setupSocketHandlers(io: Server): void {
    * Cancel a game that never left the funding phase. Whoever funded gets their
    * bond back in full (no platform cut — see handleGameEnd refundOnly).
    */
-  async function cancelFunding(game: GameState, reason: string): Promise<void> {
+  async function cancelFunding(game: GameState, reason: string, bySlot?: PlayerSlot): Promise<void> {
     if (game.phase !== 'funding') return;
     const p1Funded = game.player1.funded;
     const p2Funded = game.player2.funded;
@@ -91,9 +91,11 @@ export function setupSocketHandlers(io: Server): void {
       p2Funded && !p1Funded ? 'player2' :
       'player1'; // tie-break — nobody gets anything anyway in this case
     const result = gameManager.endGame(game, winnerSlot, 'funding_timeout');
-    io.to(game.player1.socketId).emit('funding_cancelled', { reason, p1Funded, p2Funded });
-    io.to(game.player2.socketId).emit('funding_cancelled', { reason, p1Funded, p2Funded });
-    await handleGameEnd(game, result);
+    // The player who cancelled gets a first-person message; the other gets the reason
+    const msgFor = (slot: PlayerSlot) => (bySlot && slot === bySlot ? 'You cancelled the game' : reason);
+    io.to(game.player1.socketId).emit('funding_cancelled', { reason: msgFor('player1'), p1Funded, p2Funded });
+    io.to(game.player2.socketId).emit('funding_cancelled', { reason: msgFor('player2'), p1Funded, p2Funded });
+    await handleGameEnd(game, result); // refund runs silently — no game_over for a funding cancel
   }
 
   gameManager.onFundingTimeout = async (gameId) => {
@@ -574,7 +576,7 @@ export function setupSocketHandlers(io: Server): void {
       if (game.phase === 'funding') {
         const slot = gameManager.getSlot(game, socket.id);
         const who = slot ? game[slot].username : 'Opponent';
-        await cancelFunding(game, `${who} left before funding completed`);
+        await cancelFunding(game, `${who} cancelled the game`, slot || undefined);
         return;
       }
       const result = gameManager.forfeit(socket.id);
@@ -700,8 +702,14 @@ export function setupSocketHandlers(io: Server): void {
     const winner = game[result.winner];
     const loser = game[result.loser];
 
-    io.to(winner.socketId).emit('settling', { message: '💰 Settling accounts...' });
-    io.to(loser.socketId).emit('settling', { message: '💰 Settling accounts...' });
+    // A funding-phase cancel is not a result: both players were already told via
+    // funding_cancelled and sent to the lobby. Settle/refund and record quietly.
+    const silent = result.reason === 'funding_timeout';
+
+    if (!silent) {
+      io.to(winner.socketId).emit('settling', { message: '💰 Settling accounts...' });
+      io.to(loser.socketId).emit('settling', { message: '💰 Settling accounts...' });
+    }
 
     const platformCutPct = Math.min(100, Math.max(0, parseInt(process.env.PLATFORM_CUT_PERCENT || '5') || 5));
 
@@ -766,14 +774,16 @@ export function setupSocketHandlers(io: Server): void {
       hitLog: result.hitLog,
     };
 
-    io.to(winner.socketId).emit('game_over', {
-      ...base, yourPayout: winnerPayout,
-      message: winMsg(result.reason, loser.username),
-    });
-    io.to(loser.socketId).emit('game_over', {
-      ...base, yourPayout: loserPayout,
-      message: loseMsg(result.reason, winner.username, result.forfeited),
-    });
+    if (!silent) {
+      io.to(winner.socketId).emit('game_over', {
+        ...base, yourPayout: winnerPayout,
+        message: winMsg(result.reason, loser.username),
+      });
+      io.to(loser.socketId).emit('game_over', {
+        ...base, yourPayout: loserPayout,
+        message: loseMsg(result.reason, winner.username, result.forfeited),
+      });
+    }
 
     // Record to DB — skipped when nobody funded, otherwise the tie-break 'winner'
     // would get a win and the other player a loss for a match that never started

@@ -126,6 +126,7 @@ export default function HerdswackerGame() {
   // Funding phase
   const [fundingStartedAt, setFundingStartedAt] = useState<number>(0);
   const [fundingError, setFundingError] = useState<string>('');
+  const [lobbyNotice, setLobbyNotice] = useState<string>(''); // e.g. "X cancelled the game"
   const [showDisclaimer, setShowDisclaimer] = useState<boolean>(() => !hasAcknowledgedDisclaimer());
 
   // PIN state
@@ -151,6 +152,7 @@ export default function HerdswackerGame() {
       lobby.clearChallenges();
       setFundingStartedAt(Date.now());
       setFundingError('');
+      setLobbyNotice('');
 
       if (!embeddedMode && privateKey) {
         bsvWalletService.connect(privateKey.toWif()).catch(console.error);
@@ -169,7 +171,11 @@ export default function HerdswackerGame() {
     },
 
     onFundingCancelled: ({ reason }) => {
-      setFundingError(reason || 'Funding cancelled');
+      // Phase is already back to 'lobby' (useMultiplayer); show who cancelled there
+      setFundingError('');
+      setLobbyNotice(reason || 'The match was cancelled');
+      gameState.resetBoards();
+      lobby.clearChallenges();
       stopMusic();
     },
 
@@ -746,6 +752,7 @@ export default function HerdswackerGame() {
           walletAddress={walletAddress}
           balance={balance}
           username={username}
+          notice={lobbyNotice}
           selectedTier={selectedTier}
           onRefreshBalance={() => refreshBalance()}
           onSaveUsername={saveUsername}

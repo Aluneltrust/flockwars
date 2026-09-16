@@ -312,6 +312,17 @@ export const useMultiplayer = (callbacks: MultiplayerCallbacks) => {
     socket.on('funding_cancelled', (data) => {
       setMessage(data.reason || 'Funding cancelled');
       clearActiveGame();
+      // Quiet return to the lobby for both players — a cancelled match has no result
+      setGamePhase('lobby');
+      setGameId('');
+      setOpponentName('');
+      setOpponentAddress('');
+      setWinner(null);
+      setMyFunded(false);
+      setOpponentFunded(false);
+      setEscrowAddress('');
+      setHitSats(0);
+      setBondSats(0);
       callbacksRef.current.onFundingCancelled(data);
     });
 

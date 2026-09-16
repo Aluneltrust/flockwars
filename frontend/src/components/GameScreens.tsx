@@ -258,6 +258,7 @@ interface LobbyScreenProps {
   walletAddress: string;
   balance: number;
   username: string;
+  notice?: string; // one-line status shown under the title (e.g. "X cancelled the game")
   selectedTier: number;
   onRefreshBalance: () => void;
   onSaveUsername: (name: string) => void;
@@ -281,7 +282,7 @@ interface LobbyScreenProps {
 
 export function LobbyScreen(props: LobbyScreenProps) {
   const {
-    walletAddress, balance, username, selectedTier,
+    walletAddress, balance, username, notice, selectedTier,
     onRefreshBalance, onSaveUsername, onSelectTier, onFindMatch,
     onShowWallet, onShowLeaderboard,
     lobbyPlayers, lobbyOnlineCount, myAddress,
@@ -295,6 +296,8 @@ export function LobbyScreen(props: LobbyScreenProps) {
       <div className="lobby-card">
         <div className="game-logo"><ShieldPlus size={48} className="icon-amber" /></div>
         <h1 className="game-title">FLOCK WARS</h1>
+
+        {notice && <div className="lobby-notice">{notice}</div>}
 
         <div className="lobby-username">
           <input

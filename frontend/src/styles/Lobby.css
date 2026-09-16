@@ -261,6 +261,19 @@
   text-align: center;
 }
 
+/* Neutral one-line status under the title (e.g. "X cancelled the game") */
+.lobby-notice {
+  margin: 0 0 0.6rem;
+  padding: 0.45rem 0.75rem;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  border-radius: 0.6rem;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: #e2e8f0;
+  text-align: center;
+}
+
 .balance-warning svg {
   flex-shrink: 0;
   color: #f87171;
