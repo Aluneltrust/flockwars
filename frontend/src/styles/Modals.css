@@ -173,3 +173,12 @@
   text-align: left;
 }
 .modal-card.game-over .settlement-notice svg { flex-shrink: 0; margin-top: 2px; color: #fbbf24; }
+.modal-card.game-over .result-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin: 0.3rem 0;
+  font-size: 0.85rem;
+}
+.modal-card.game-over .result-label { color: #94a3b8; white-space: nowrap; }
+.modal-card.game-over .result-values { color: #e2e8f0; font-weight: 600; text-align: right; }

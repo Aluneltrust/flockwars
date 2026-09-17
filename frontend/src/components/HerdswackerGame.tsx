@@ -52,6 +52,7 @@ import {
   RulesModal,
   LeaderboardModal,
   IntroPage,
+  type GameOverStats,
 } from './GameScreens';
 import FundingScreen from './FundingScreen';
 import CountdownOverlay from './CountdownOverlay';
@@ -142,6 +143,7 @@ export default function HerdswackerGame() {
 
   const [musicVolume, setMusicVolume] = useState(0.15);
   const [gameOverPot, setGameOverPot] = useState<number | null>(null);
+  const [gameOverStats, setGameOverStats] = useState<GameOverStats | null>(null);
   
   // ============================================================================
   // MULTIPLAYER CALLBACKS
@@ -220,10 +222,17 @@ export default function HerdswackerGame() {
     onTurnChange: () => {},
     onTurnCountdown: () => { /* overlay reads turnSecondsLeft from hook */ },
 
-    onGameOver: ({ winner: winnerRole, yourPayout, settleTxid, forfeited, breakdown }) => {
+    onGameOver: ({ winner: winnerRole, yourPayout, settleTxid, forfeited, breakdown, p1HitsReceived, p2HitsReceived }) => {
       stopMusic();
       setGameOverPot(breakdown?.available ?? null);
-      const playerWon = winnerRole === multiplayer.myRoleRef.current;
+      const me = multiplayer.myRoleRef.current;
+      setGameOverStats({
+        myHits: me === 'player1' ? p2HitsReceived : p1HitsReceived,       // hits I landed
+        opponentHits: me === 'player1' ? p1HitsReceived : p2HitsReceived,
+        myPayout: breakdown ? (me === 'player1' ? breakdown.p1Payout : breakdown.p2Payout) : null,
+        opponentPayout: breakdown ? (me === 'player1' ? breakdown.p2Payout : breakdown.p1Payout) : null,
+      });
+      const playerWon = winnerRole === me;
       if (playerWon && yourPayout > 0) {
         gameState.addTransaction(yourPayout, `Winner payout (${yourPayout} sats)`, settleTxid || 'pending');
         playVictory();
@@ -947,6 +956,7 @@ export default function HerdswackerGame() {
           missSats={0}
           opponentName={multiplayer.opponentName}
           balance={balance}
+          stats={gameOverStats}
           onPlayAgain={handleResetGame}
         />
       )}

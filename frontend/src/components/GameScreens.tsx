@@ -421,6 +421,13 @@ export function PausedModal({ pauseMessage, fundsCountdown, walletAddress, onFun
 // GAME OVER MODAL
 // ============================================================================
 
+export interface GameOverStats {
+  myHits: number;                 // hits I landed on the opponent
+  opponentHits: number;           // hits the opponent landed on me
+  myPayout: number | null;        // sats paid to me after settlement (null = not settled)
+  opponentPayout: number | null;  // sats paid to the opponent (null = not settled)
+}
+
 interface GameOverModalProps {
   winner: 'player' | 'opponent' | null;
   message: string;
@@ -430,11 +437,12 @@ interface GameOverModalProps {
   missSats: number;     // deprecated — misses are free now, retained for backward-compat
   opponentName: string;
   balance: number;
+  stats?: GameOverStats | null;
   onPlayAgain: () => void;
 }
 
 export function GameOverModal(props: GameOverModalProps) {
-  const { winner, message, gamePot, opponentName, balance, onPlayAgain } = props;
+  const { winner, message, gamePot, opponentName, balance, stats, onPlayAgain } = props;
 
   return (
     <div className="modal-overlay">
@@ -448,7 +456,22 @@ export function GameOverModal(props: GameOverModalProps) {
         <div className="pot-breakdown">
           <div className="pot-title"><Coins size={16} /> Escrow: {gamePot.toLocaleString()} sats (both bonds)</div>
           <div className="pot-details">
-            {winner === 'player' ? (
+            {stats ? (
+              <>
+                <div className="result-row">
+                  <span className="result-label">Hits landed</span>
+                  <span className="result-values">You {stats.myHits} · {opponentName} {stats.opponentHits}</span>
+                </div>
+                <div className="result-row">
+                  <span className="result-label">Paid out</span>
+                  <span className="result-values">
+                    {stats.myPayout !== null && stats.opponentPayout !== null
+                      ? <>You {stats.myPayout.toLocaleString()} sats · {opponentName} {stats.opponentPayout.toLocaleString()} sats</>
+                      : 'Settlement pending'}
+                  </span>
+                </div>
+              </>
+            ) : winner === 'player' ? (
               <div className="winner-reward"><Trophy size={14} /> You earned from {opponentName}'s bond based on hits landed. Settlement on-chain.</div>
             ) : (
               <div className="loser-result">Hits against you were debited from your bond. Unused bond refunded (unless forfeit).</div>
