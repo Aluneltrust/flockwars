@@ -438,7 +438,7 @@ export function GameOverModal(props: GameOverModalProps) {
 
   return (
     <div className="modal-overlay">
-      <div className="modal-card">
+      <div className="modal-card game-over">
         <div className="modal-emoji">
           {winner === 'player' ? <Trophy size={56} className="icon-gold" /> : <Skull size={56} className="icon-red" />}
         </div>

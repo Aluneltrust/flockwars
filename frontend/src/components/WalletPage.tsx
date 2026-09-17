@@ -364,6 +364,18 @@ export default function WalletPage({ onBack, walletPrivateKey, walletAddress: pr
                 >
                   <span className="address-text">{walletAddress}</span>
                   <span className="copy-icon"><Copy size={14} /></span>
+                  <a
+                    className="copy-icon"
+                    href={BSV_NETWORK === 'main'
+                      ? `https://whatsonchain.com/address/${walletAddress}`
+                      : `https://test.whatsonchain.com/address/${walletAddress}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title="View on chain"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <ExternalLink size={14} />
+                  </a>
                 </div>
                 <p className="address-hint">Click address to copy • Send BSV here to fund your game wallet</p>
               </div>

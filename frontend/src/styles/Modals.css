@@ -152,3 +152,24 @@
   background: rgba(251, 191, 36, 0.1);
   border-radius: 0.5rem;
 }
+
+/* Game-over modal: tighter vertical rhythm, clear gap before the button */
+.modal-card.game-over { padding: 1.5rem 1.75rem; }
+.modal-card.game-over .modal-emoji { margin-bottom: 0.5rem; }
+.modal-card.game-over .modal-title { margin-bottom: 0.25rem; }
+.modal-card.game-over p { margin-bottom: 0.75rem; }
+.modal-card.game-over .pot-breakdown { padding: 0.75rem 1rem; margin: 0.75rem 0; }
+.modal-card.game-over .pot-title { margin-bottom: 0.4rem; }
+.modal-card.game-over .pot-details { margin-bottom: 0; }
+.modal-card.game-over .final-balance { margin: 0.75rem 0; }
+.modal-card.game-over .settlement-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0.75rem 0 1.25rem;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: #94a3b8;
+  text-align: left;
+}
+.modal-card.game-over .settlement-notice svg { flex-shrink: 0; margin-top: 2px; color: #fbbf24; }
